@@ -1,9 +1,10 @@
 //! Finds git worktrees whose branch is already in the default branch.
 
 use std::{
-    fs,
+    env, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{self, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::secrets;
@@ -200,7 +201,8 @@ fn how_landed(repository: &Path, branch: &str, target: &str) -> Option<Landed> {
     // one that `git cherry` finds in the target when the branch was squashed into it
     let base = git(repository, &["merge-base", target, &branch])?;
     let tree = git(repository, &["rev-parse", &format!("{branch}^{{tree}}")])?;
-    let squash = git(
+    let scratch = Scratch::beside(repository)?;
+    let squash = scratch.git(
         repository,
         &[
             "-c",
@@ -215,13 +217,68 @@ fn how_landed(repository: &Path, branch: &str, target: &str) -> Option<Landed> {
             "_",
         ],
     )?;
-    let cherry = git(repository, &["cherry", target, &squash])?;
+    let cherry = scratch.git(repository, &["cherry", target, &squash])?;
     cherry.starts_with('-').then_some(Landed::Squashed)
+}
+
+/// Makes every scratch folder of this process a different one.
+static SCRATCH_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/**
+ * The squash test needs a commit that exists nowhere, and writing it into the repository would
+ * leave an object behind on a dry run. Git writes new objects to `GIT_OBJECT_DIRECTORY` and still
+ * reads the repository's own through `GIT_ALTERNATE_OBJECT_DIRECTORIES`, so the commit goes to a
+ * folder in the temporary directory, which is removed when this is dropped
+ **/
+#[derive(Debug)]
+struct Scratch {
+    folder: PathBuf,
+    /// The object folder of the repository, read but never written.
+    objects: PathBuf,
+}
+
+impl Scratch {
+    fn beside(repository: &Path) -> Option<Self> {
+        let objects = git(
+            repository,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ],
+        )?;
+        let count = SCRATCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        let folder = env::temp_dir().join(format!("reclaim-objects-{}-{count}", process::id()));
+        fs::create_dir(&folder).ok()?;
+        Some(Self {
+            folder,
+            objects: PathBuf::from(objects),
+        })
+    }
+
+    fn git(&self, folder: &Path, args: &[&str]) -> Option<String> {
+        let mut command = Command::new("git");
+        command
+            .env("GIT_OBJECT_DIRECTORY", &self.folder)
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.objects);
+        output_of(command, folder, args)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
 }
 
 /// Runs git in `folder` and returns its trimmed output, or `None` when it fails.
 fn git(folder: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
+    output_of(Command::new("git"), folder, args)
+}
+
+fn output_of(mut git: Command, folder: &Path, args: &[&str]) -> Option<String> {
+    let output = git
         .arg("-C")
         .arg(folder)
         .args(args)
@@ -312,10 +369,27 @@ mod tests {
             &repository,
             &["commit", "--quiet", "-m", "squashed feature"],
         );
+        let objects = || git(&repository, &["count-objects"]).unwrap();
+        let before = objects();
         assert_eq!(
             found(&repository),
             [("feature".to_owned(), Landed::Squashed)]
         );
+        assert_eq!(
+            objects(),
+            before,
+            "the test commit was written into the repository"
+        );
+    }
+
+    #[test]
+    fn the_scratch_folder_is_removed() {
+        let (_root, repository) = repository();
+        let scratch = Scratch::beside(&repository).unwrap();
+        let folder = scratch.folder.clone();
+        assert!(folder.is_dir());
+        drop(scratch);
+        assert!(!folder.exists(), "{} was left behind", folder.display());
     }
 
     #[test]

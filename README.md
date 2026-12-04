@@ -96,7 +96,6 @@ reclaim reads the clone id and the clone count of each file from APFS. Clones of
 - A Time Machine local snapshot holds freed space until it expires. `frees` does not subtract that.
 - A clone that was edited after cloning counts only its own blocks, so `frees` can be lower than the truth.
 - Large folders are slow: ten million files take minutes.
-- A dry run of the `worktrees` step writes one loose git object per branch it tests.
 
 ## Safety
 
