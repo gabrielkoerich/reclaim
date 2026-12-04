@@ -36,6 +36,8 @@ pub(crate) enum Action {
     Trash {
         patterns: Vec<String>,
         age: Option<Age>,
+        /// A file each match must hold, such as the `CACHEDIR.TAG` of a build folder.
+        marker: Option<String>,
     },
     /// Moves git worktrees whose branch has landed to the Trash, in repositories under the roots.
     Worktrees { roots: Vec<String> },
@@ -106,6 +108,7 @@ struct RawStep {
     older_than_days: Option<u64>,
     #[serde(default)]
     each: Each,
+    has: Option<String>,
     #[serde(default)]
     consent: Consent,
     note: Option<String>,
@@ -116,6 +119,9 @@ impl TryFrom<RawStep> for Step {
 
     fn try_from(raw: RawStep) -> Result<Self> {
         let has_age = raw.older_than_days.is_some();
+        if raw.has.is_some() && raw.paths.is_empty() {
+            bail!("step {}: has needs paths", raw.name);
+        }
         let action = match (raw.run, raw.paths.is_empty(), raw.worktrees.is_empty()) {
             (Some(command), true, true) if !has_age => Action::Run(command),
             (None, true, false) if !has_age => Action::Worktrees {
@@ -127,6 +133,7 @@ impl TryFrom<RawStep> for Step {
                     days,
                     each: raw.each,
                 }),
+                marker: raw.has,
             },
             (None, true, true) => bail!("step {}: set run, paths or worktrees", raw.name),
             (Some(_), true, true) | (None, true, false) => {
@@ -273,8 +280,22 @@ mod tests {
                     days: 30,
                     each: Each::File
                 }),
+                marker: None,
             }
         );
+    }
+
+    #[test]
+    fn has_names_a_file_each_match_must_hold() {
+        let marked =
+            "[[step]]\nname = \"x\"\npaths = [\"~/code/*/target\"]\nhas = \"CACHEDIR.TAG\"\n";
+        let Action::Trash { marker, .. } = &merge(marked, None).unwrap().steps[0].action else {
+            panic!("expected a trash step");
+        };
+        assert_eq!(marker.as_deref(), Some("CACHEDIR.TAG"));
+
+        let command = "[[step]]\nname = \"x\"\nrun = \"true\"\nhas = \"CACHEDIR.TAG\"\n";
+        assert!(merge(command, None).is_err(), "has applies to paths only");
     }
 
     #[test]

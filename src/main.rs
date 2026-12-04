@@ -27,7 +27,7 @@ use anyhow::{Context, Result, bail};
 use trash::macos::{DeleteMethod, TrashContextExtMacos};
 
 use crate::{
-    config::{Consent, Step},
+    config::{Action, Consent, Step},
     guard::{Guard, Kind},
     plan::{Care, Kept, Plan, Target, Work},
     size::{Human, Size, Tally},
@@ -36,7 +36,7 @@ use crate::{
 };
 
 const USAGE: &str = "\
-usage: reclaim [-n | --yes] [--force] [--min SIZE] [--empty-trash] [name ...]
+usage: reclaim [-n | --yes] [--force] [--min SIZE] [--days N] [--empty-trash] [name ...]
        reclaim du [-s] [path ...]
        reclaim --list
 
@@ -46,6 +46,7 @@ Asks before each step. Files go to the Trash.
   -y, --yes       do every step without asking, except the ones marked always-ask
   -f, --force     also take what holds a key or secret, and merged worktrees with changes
       --min SIZE  skip what frees less, such as 500M or 1G
+      --days N    use N days as the age for every step that has one
       --empty-trash  empty the Trash at the end
       --list      list the steps and stop
   name            a step or a group, to run only those
@@ -101,6 +102,8 @@ struct Clean {
     mode: Mode,
     trash: Trash,
     min: u64,
+    /// Replaces the age of every step that has one.
+    days: Option<u64>,
     names: Vec<String>,
 }
 
@@ -110,6 +113,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
         care: Care::Careful,
         trash: Trash::Keep,
         min: 0,
+        days: None,
         names: Vec::new(),
     };
     let mut list = false;
@@ -130,6 +134,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
                 let value = args.next().context("--min needs a size, such as 500M")?;
                 clean.min = size::parse(&value)
                     .with_context(|| format!("--min {value}: not a size, try 500M or 1G"))?;
+            }
+            "--days" => {
+                let value = args.next().context("--days needs a number of days")?;
+                let days: u64 = value
+                    .parse()
+                    .with_context(|| format!("--days {value}: not a number of days"))?;
+                clean.days = Some(days);
             }
             option if option.starts_with('-') => bail!("unknown option {option}"),
             _ => clean.names.push(arg),
@@ -559,7 +570,14 @@ fn du(depth: Depth, paths: &[PathBuf], home: &Path, paint: Paint) {
 }
 
 fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
-    let steps = select(steps, &request.names)?;
+    let mut steps = select(steps, &request.names)?;
+    if let Some(days) = request.days {
+        for step in &mut steps {
+            if let Action::Trash { age: Some(age), .. } = &mut step.action {
+                age.days = days;
+            }
+        }
+    }
     let paint = session.paint;
     let home = session.guard.home();
     let before = free_text(home);
@@ -694,7 +712,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Action;
 
     fn step(name: &str, group: Option<&str>, consent: Consent) -> Step {
         Step {

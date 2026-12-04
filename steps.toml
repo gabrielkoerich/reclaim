@@ -5,7 +5,8 @@
 #
 # A step has one of:
 #   run        a shell command
-#   paths      globs moved to the Trash, ~ is the home folder
+#   paths      globs moved to the Trash, ~ is the home folder. As in a shell, * skips a name
+#              that starts with a dot, so a hidden folder is matched only when it is named
 #   worktrees  folders to look for git repositories in, up to three levels down. Worktrees on
 #              a branch that is merged or squashed into the default branch go to the Trash,
 #              unless they have changes, are locked or are detached. The branch stays.
@@ -13,7 +14,8 @@
 #   check            a shell command that must succeed
 #   older_than_days  with paths, only what was last modified before that
 #   each             "entry" (default) tests each match, "file" tests the files under it
-#   consent          "default", "always-ask" (asks even with --yes), "opt-in" (only when named)
+#   has              with paths, a file each match must hold, such as CACHEDIR.TAG
+#   consent         "default", "always-ask" (asks even with --yes), "opt-in" (only when named)
 #   note             a line shown with the step
 
 # Package managers
@@ -89,6 +91,28 @@ needs = "docker"
 check = "docker info"
 run = "docker builder prune -f && docker image prune -f"
 note = "the build cache and dangling images, containers and volumes stay"
+
+# Build output of projects nobody touched for two weeks, up to three levels under a code folder.
+# Cargo writes CACHEDIR.TAG into every target folder, so a source folder named target stays.
+
+[[step]]
+name = "rust-target"
+group = "builds"
+has = "CACHEDIR.TAG"
+older_than_days = 14
+note = "cargo build output of projects not built lately, the next build starts from scratch"
+paths = [
+    "~/Projects/*/target", "~/Projects/*/*/target", "~/Projects/*/*/*/target",
+    "~/projects/*/target", "~/projects/*/*/target", "~/projects/*/*/*/target",
+    "~/Code/*/target", "~/Code/*/*/target", "~/Code/*/*/*/target",
+    "~/code/*/target", "~/code/*/*/target", "~/code/*/*/*/target",
+    "~/src/*/target", "~/src/*/*/target", "~/src/*/*/*/target",
+    "~/dev/*/target", "~/dev/*/*/target", "~/dev/*/*/*/target",
+    "~/Developer/*/target", "~/Developer/*/*/target", "~/Developer/*/*/*/target",
+    "~/work/*/target", "~/work/*/*/target", "~/work/*/*/*/target",
+    "~/repos/*/target", "~/repos/*/*/target", "~/repos/*/*/*/target",
+    "~/git/*/target", "~/git/*/*/target", "~/git/*/*/*/target",
+]
 
 # Git
 

@@ -1,11 +1,15 @@
 //! Turns a step into what it would do on this machine.
 
 use std::{
+    collections::HashSet,
     env, fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, SystemTime},
 };
+
+use glob::MatchOptions;
 
 use crate::{
     config::{Action, Age, Each, Step},
@@ -90,8 +94,16 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
 
     let (work, kept) = match &step.action {
         Action::Run(command) => (Work::Command(command.clone()), Vec::new()),
-        Action::Trash { patterns, age } => {
-            plan_trash(trash_targets(patterns, *age, home, now), guard, care)
+        Action::Trash {
+            patterns,
+            age,
+            marker,
+        } => {
+            let mut found = matches(patterns, home);
+            if let Some(marker) = marker {
+                found.retain(|path| path.join(marker).is_file());
+            }
+            plan_trash(trash_targets(found, *age, now), guard, care)
         }
         Action::Worktrees { roots } => plan_worktrees(roots, guard, care),
     };
@@ -189,13 +201,8 @@ fn plan_worktrees(roots: &[String], guard: &Guard, care: Care) -> (Work, Vec<Kep
     (work, kept)
 }
 
-/// What the patterns match, cut down by the age when the step has one.
-fn trash_targets(
-    patterns: &[String],
-    age: Option<Age>,
-    home: &Path,
-    now: SystemTime,
-) -> Vec<Target> {
+/// The matches as targets with their sizes, cut down by the age when the step has one.
+fn trash_targets(found: Vec<PathBuf>, age: Option<Age>, now: SystemTime) -> Vec<Target> {
     let cutoff = age.map(|age| {
         now.checked_sub(Duration::from_secs(age.days * SECONDS_PER_DAY))
             .unwrap_or(SystemTime::UNIX_EPOCH)
@@ -206,7 +213,7 @@ fn trash_targets(
         path,
     };
     let mut targets: Vec<Target> = Vec::new();
-    for path in matches(patterns, home) {
+    for path in found {
         match (age.map(|age| age.each), cutoff) {
             (Some(Each::File), Some(cutoff)) => {
                 for file in old_files(path, cutoff) {
@@ -247,17 +254,28 @@ fn expand(pattern: &str, home: &Path) -> PathBuf {
 
 /// Expands the patterns. The guard decides later which matches may go.
 fn matches(patterns: &[String], home: &Path) -> Vec<PathBuf> {
+    // By device and inode: ~/Projects and ~/projects are one folder on a case-insensitive volume
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
     let mut found: Vec<PathBuf> = Vec::new();
+    // As in a shell, * skips a name that starts with a dot. A hidden folder belongs to a tool,
+    // so a pattern reaches one only by naming it
+    let options = MatchOptions {
+        require_literal_leading_dot: true,
+        ..MatchOptions::default()
+    };
     for pattern in patterns {
         let expanded = expand(pattern, home);
         let Some(expanded) = expanded.to_str() else {
             continue;
         };
-        let Ok(paths) = glob::glob(expanded) else {
+        let Ok(paths) = glob::glob_with(expanded, options) else {
             continue;
         };
         for path in paths.flatten() {
-            if !found.contains(&path) {
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if seen.insert((metadata.dev(), metadata.ino())) {
                 found.push(path);
             }
         }
@@ -306,6 +324,7 @@ mod tests {
             action: Action::Trash {
                 patterns: patterns.iter().map(|&pattern| pattern.to_owned()).collect(),
                 age,
+                marker: None,
             },
             consent: Consent::Default,
             note: None,
@@ -413,6 +432,54 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_keeps_the_step_to_real_build_folders() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let now = SystemTime::now();
+        write(&home.join("code/stale/target/CACHEDIR.TAG"), 40, now);
+        write(&home.join("code/stale/target/debug/app"), 40, now);
+        write(&home.join("code/active/target/CACHEDIR.TAG"), 40, now);
+        write(&home.join("code/active/target/debug/app"), 1, now);
+        write(&home.join("code/docs/target/chapter.md"), 40, now);
+        write(&home.join("code/.tool/target/CACHEDIR.TAG"), 40, now);
+        File::open(home.join("code/.tool/target"))
+            .unwrap()
+            .set_modified(now - DAY * 40)
+            .unwrap();
+        // A folder's own date counts as a change, and these were all made a moment ago
+        for folder in [
+            "stale/target",
+            "stale/target/debug",
+            "active/target",
+            "docs/target",
+        ] {
+            File::open(home.join("code").join(folder))
+                .unwrap()
+                .set_modified(now - DAY * 40)
+                .unwrap();
+        }
+
+        let mut step = trash_step(
+            &["~/code/*/target", "~/CODE/*/target"],
+            Some(Age {
+                days: 14,
+                each: Each::Entry,
+            }),
+        );
+        let Action::Trash { marker, .. } = &mut step.action else {
+            panic!("expected a trash step");
+        };
+        *marker = Some("CACHEDIR.TAG".to_owned());
+
+        let plan = plan(&step, &guard(&home), now, Care::Careful).unwrap();
+        assert_eq!(
+            target_paths(&plan),
+            [home.join("code/stale/target")],
+            "an active build, a folder with no marker, a hidden folder and a second spelling stay"
+        );
+    }
+
+    #[test]
     fn force_never_lifts_a_refusal_of_the_guard() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
@@ -450,11 +517,14 @@ mod tests {
         );
         let plan = plan(&step, &guard(&home), now, Care::Careful).unwrap();
         assert_eq!(plan.work, Work::Nothing);
-        assert!(
-            plan.kept.iter().any(|kept| kept.path == outside),
-            "{:?}",
-            plan.kept
-        );
+        // The file outside is reached by two patterns and reported once
+        let outside_kept = plan
+            .kept
+            .iter()
+            .filter(|kept| kept.path.ends_with("secret"))
+            .count();
+        assert_eq!(outside_kept, 1, "{:?}", plan.kept);
+        assert_eq!(plan.kept.len(), 2, "the file outside and the home folder");
     }
 
     #[test]

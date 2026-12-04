@@ -27,10 +27,13 @@ reclaim --yes        # do every step without asking
 reclaim --force      # also take what holds a key, a secret or uncommitted work
 reclaim caches uv    # only these steps or groups
 reclaim --min 1G     # skip what frees less
+reclaim --days 3     # use 3 days for every step with an age
 reclaim --list       # list the steps
 ```
 
 Files go to the Trash. Add `--empty-trash` to empty it at the end. The largest steps come first.
+
+The built-in steps cover package manager caches, cargo `target` folders of projects not built for two weeks, merged git worktrees, Docker's build cache, unavailable simulators and old coding agent sessions.
 
 A size such as `18.2G (frees 3.1G)` means clones elsewhere keep the other 15.1 GB.
 
