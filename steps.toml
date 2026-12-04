@@ -108,7 +108,7 @@ paths = [
 name = "brave-cache"
 group = "library"
 consent = "always-ask"
-check = "pgrep -xq 'Brave Browser'; [ $? -eq 1 ]"
+check = "pgrep -x 'Brave Browser'; [ $? -eq 1 ]"
 skipped = "Brave is open"
 paths = ["~/Library/Caches/BraveSoftware", "~/Library/Caches/com.brave.Browser"]
 
@@ -116,7 +116,7 @@ paths = ["~/Library/Caches/BraveSoftware", "~/Library/Caches/com.brave.Browser"]
 name = "chrome-cache"
 group = "library"
 consent = "always-ask"
-check = "pgrep -xq 'Google Chrome'; [ $? -eq 1 ]"
+check = "pgrep -x 'Google Chrome'; [ $? -eq 1 ]"
 skipped = "Chrome is open"
 paths = ["~/Library/Caches/Google/Chrome"]
 
@@ -124,7 +124,7 @@ paths = ["~/Library/Caches/Google/Chrome"]
 name = "telegram-cache"
 group = "library"
 consent = "always-ask"
-check = "pgrep -xq Telegram; [ $? -eq 1 ]"
+check = "pgrep -x Telegram; [ $? -eq 1 ]"
 skipped = "Telegram is open"
 paths = ["~/Library/Caches/ru.keepcoder.Telegram"]
 note = "media Telegram downloads again when you open a chat"

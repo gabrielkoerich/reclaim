@@ -663,7 +663,7 @@ mod tests {
     #[test]
     fn the_app_check_passes_only_when_pgrep_finds_no_process() {
         let mut step = trash_step(&[], None);
-        let check = |name: &str| format!("pgrep -xq '{name}'; [ $? -eq 1 ]");
+        let check = |name: &str| format!("pgrep -x '{name}'; [ $? -eq 1 ]");
 
         step.check = Some(check("no-such-process-reclaim-test"));
         assert!(passes_check(&step), "nothing by that name runs");
@@ -675,7 +675,7 @@ mod tests {
             "a running process must fail the check"
         );
 
-        step.check = Some("no-such-pgrep-reclaim-test -xq x; [ $? -eq 1 ]".to_owned());
+        step.check = Some("no-such-pgrep-reclaim-test -x x; [ $? -eq 1 ]".to_owned());
         assert!(!passes_check(&step), "a missing pgrep must not pass");
     }
 }
