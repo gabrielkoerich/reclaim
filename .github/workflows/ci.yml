@@ -98,7 +98,8 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes
 
-      # The formula builds from the crate, so it needs no macOS runner and works while this repository is private
+      # The formula builds from the crate on the user's Mac: no macOS runner here, and a binary
+      # built locally needs no signing or notarization. A prebuilt binary would need both
       - name: Update the Homebrew formula
         if: steps.version.outputs.version
         env:

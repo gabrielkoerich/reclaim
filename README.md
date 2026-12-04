@@ -1,5 +1,7 @@
 # reclaim
 
+[![CI](https://github.com/gabrielkoerich/reclaim/actions/workflows/ci.yml/badge.svg)](https://github.com/gabrielkoerich/reclaim/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/gabrielkoerich/reclaim)](https://github.com/gabrielkoerich/reclaim/releases/latest) [![Homebrew](https://img.shields.io/badge/homebrew-gabrielkoerich%2Ftap-orange)](https://github.com/gabrielkoerich/homebrew-tap) [![crates.io](https://img.shields.io/crates/v/reclaim-cli)](https://crates.io/crates/reclaim-cli) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 Frees disk space on a developer Mac and shows how much each step really frees.
 
 `du` and Finder count a copy-on-write clone at its full size. With git worktrees cloned from a template, a folder can show 950 GB on a 926 GB disk. reclaim asks APFS which blocks are shared, so the number it prints is the space you get back.
