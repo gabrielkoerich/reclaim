@@ -33,7 +33,16 @@ reclaim --list       # list the steps
 
 Files go to the Trash. Add `--empty-trash` to empty it at the end. The largest steps come first.
 
-The built-in steps cover package manager caches, cargo `target` folders of projects not built for two weeks, merged git worktrees, Docker's build cache, unavailable simulators and old coding agent sessions.
+The built-in steps cover:
+
+- package manager caches: Homebrew, uv, npm, bun, go, pip
+- cargo `target` folders of projects not built for two weeks
+- git worktrees whose branch is merged or squashed
+- a fixed list of developer tool folders in `~/Library/Caches`, and the caches of Brave, Chrome and Telegram while the app is closed
+- Docker's build cache and unavailable simulators
+- sessions older than 30 days of Claude Code, Codex, opencode and Grok
+
+Apple's own caches, such as CloudKit, are never touched. More than 50 files from one step go to the Trash as one folder that keeps their layout.
 
 A size such as `18.2G (frees 3.1G)` means clones elsewhere keep the other 15.1 GB.
 

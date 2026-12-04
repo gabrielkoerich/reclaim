@@ -73,6 +73,52 @@ name = "hardhat"
 group = "caches"
 paths = ["~/Library/Caches/hardhat-nodejs"]
 
+[[step]]
+name = "opencode-cache"
+group = "caches"
+paths = ["~/.cache/opencode"]
+
+# ~/Library/Caches, as a list of folders known to be safe. Never a wildcard over it: Apple's own
+# caches, such as CloudKit, belong to the system.
+
+[[step]]
+name = "library-caches"
+group = "library"
+note = "downloads of developer tools, each tool fetches them again"
+paths = [
+    "~/Library/Caches/colima",
+    "~/Library/Caches/org.swift.swiftpm",
+    "~/Library/Caches/CocoaPods",
+    "~/Library/Caches/Yarn",
+    "~/Library/Caches/ms-playwright",
+    "~/Library/Caches/Cypress",
+    "~/Library/Caches/electron",
+    "~/Library/Caches/typescript",
+    "~/Library/Caches/JetBrains",
+    "~/Library/Caches/ort.pyke.io",
+]
+
+# An app rewrites its cache while it runs, so these apply only while the app is closed
+
+[[step]]
+name = "brave-cache"
+group = "library"
+check = "! pgrep -xq 'Brave Browser'"
+paths = ["~/Library/Caches/BraveSoftware", "~/Library/Caches/com.brave.Browser"]
+
+[[step]]
+name = "chrome-cache"
+group = "library"
+check = "! pgrep -xq 'Google Chrome'"
+paths = ["~/Library/Caches/Google/Chrome"]
+
+[[step]]
+name = "telegram-cache"
+group = "library"
+check = "! pgrep -xq Telegram"
+paths = ["~/Library/Caches/ru.keepcoder.Telegram"]
+note = "media Telegram downloads again when you open a chat"
+
 # Xcode
 
 [[step]]
@@ -138,6 +184,36 @@ group = "agents"
 consent = "always-ask"
 paths = ["~/.claude/jobs/*"]
 older_than_days = 30
+
+[[step]]
+name = "codex-sessions"
+group = "agents"
+consent = "always-ask"
+paths = ["~/.codex/sessions"]
+older_than_days = 30
+each = "file"
+
+# The sessions themselves are in opencode.db, one file that cannot be cut down by age
+
+[[step]]
+name = "opencode-sessions"
+group = "agents"
+consent = "always-ask"
+paths = [
+    "~/.local/share/opencode/storage",
+    "~/.local/share/opencode/tool-output",
+    "~/.local/share/opencode/log",
+]
+older_than_days = 30
+each = "file"
+
+[[step]]
+name = "opencode-snapshots"
+group = "agents"
+consent = "always-ask"
+paths = ["~/.local/share/opencode/snapshot/*"]
+older_than_days = 30
+note = "the undo history of projects opencode has not touched lately"
 
 [[step]]
 name = "grok-sessions"

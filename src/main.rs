@@ -1,5 +1,6 @@
 //! Finds and frees disk space on a developer machine.
 
+mod bin;
 mod config;
 mod guard;
 mod plan;
@@ -12,8 +13,8 @@ use std::{
     cmp::Reverse,
     env,
     ffi::CString,
-    fs::{self, File},
-    io::{self, IsTerminal, Write as _},
+    fs,
+    io::{self, IsTerminal},
     mem::MaybeUninit,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -23,8 +24,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-#[cfg(target_os = "macos")]
-use trash::macos::{DeleteMethod, TrashContextExtMacos};
 
 use crate::{
     config::{Action, Consent, Step},
@@ -260,8 +259,8 @@ impl Session {
         ));
     }
 
-    /// Moves the paths the guard still allows to the Trash, and logs each one.
-    fn trash(&self, paths: &[&Path], kind: Kind) {
+    /// Moves the paths the guard still allows to the Trash, for the step called `name`.
+    fn trash(&self, name: &str, paths: &[&Path], kind: Kind) {
         let mut allowed: Vec<&Path> = Vec::new();
         for &path in paths {
             match self.guard.refusal(path, kind) {
@@ -273,9 +272,8 @@ impl Session {
         if allowed.is_empty() {
             return;
         }
-        match move_to_trash(&allowed) {
-            Ok(()) => log_trashed(self.guard.home(), &allowed),
-            Err(error) => ui::say(&format!("  {} {error}", self.paint.red("failed:"))),
+        if let Err(error) = bin::trash(self.guard.home(), name, &allowed) {
+            ui::say(&format!("  {} {error}", self.paint.red("failed:")));
         }
     }
 
@@ -355,7 +353,7 @@ impl Session {
                 );
                 if self.agree(step.consent, &what) {
                     let paths: Vec<&Path> = targets.iter().map(|target| &*target.path).collect();
-                    self.trash(&paths, Kind::Files);
+                    self.trash(&step.name, &paths, Kind::Files);
                 }
             }
             Work::Worktrees(worktrees) => {
@@ -398,7 +396,7 @@ impl Session {
                             self.kept(&worktree.path, "it changed since the plan");
                         }
                     }
-                    self.trash(&ready, Kind::Worktree);
+                    self.trash(&step.name, &ready, Kind::Worktree);
                     let mut repositories: Vec<&Path> = worktrees
                         .iter()
                         .map(|(worktree, _)| &*worktree.repository)
@@ -424,39 +422,6 @@ fn run_command(command: &str, paint: Paint) {
         Ok(status) if status.success() => {}
         Ok(status) => ui::say(&format!("  {} {command} ({status})", paint.red("failed:"))),
         Err(error) => ui::say(&format!("  {} {command} ({error})", paint.red("failed:"))),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn move_to_trash(paths: &[&Path]) -> Result<(), String> {
-    // Finder is the default and needs automation permission, the file manager does not
-    let mut context = trash::TrashContext::default();
-    context.set_delete_method(DeleteMethod::NsFileManager);
-    context.delete_all(paths).map_err(|error| error.to_string())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn move_to_trash(_paths: &[&Path]) -> Result<(), String> {
-    Err("the Trash is only supported on macOS for now".to_owned())
-}
-
-/// Appends what went to the Trash to `~/.local/state/reclaim/trashed.log`, to trace a mistake.
-fn log_trashed(home: &Path, paths: &[&Path]) {
-    let folder = home.join(".local/state/reclaim");
-    let today = ui::date(Some(SystemTime::now()));
-    let written = fs::create_dir_all(&folder).and_then(|()| {
-        let mut log = File::options()
-            .create(true)
-            .append(true)
-            .open(folder.join("trashed.log"))?;
-        paths
-            .iter()
-            .try_for_each(|path| writeln!(log, "{today}\t{}", path.display()))
-    });
-    if let Err(error) = written {
-        ui::note(&format!(
-            "could not write the log of trashed paths: {error}"
-        ));
     }
 }
 
