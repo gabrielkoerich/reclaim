@@ -1,0 +1,119 @@
+# The steps that ship with reclaim. Add your own, replace one by name, or list names under
+# `disable`, in ~/.config/reclaim/steps.toml.
+#
+# A step has one of:
+#   run        a shell command
+#   paths      globs moved to the Trash, ~ is the home folder
+#   worktrees  folders to look for git repositories in, up to three levels down. Worktrees on
+#              a branch that is merged or squashed into the default branch go to the Trash,
+#              unless they have changes, are locked or are detached. The branch stays.
+#   needs            a program that must be on PATH
+#   check            a shell command that must succeed
+#   older_than_days  with paths, only what was last modified before that
+#   each             "entry" (default) tests each match, "file" tests the files under it
+#   consent          "default", "always-ask" (asks even with --yes), "opt-in" (only when named)
+#   note             a line shown with the step
+
+# Package managers
+
+[[step]]
+name = "brew"
+group = "caches"
+needs = "brew"
+run = "brew cleanup -s --prune=all"
+
+[[step]]
+name = "uv"
+group = "caches"
+needs = "uv"
+run = "uv cache clean"
+
+[[step]]
+name = "npm"
+group = "caches"
+needs = "npm"
+run = "npm cache clean --force"
+
+[[step]]
+name = "bun"
+group = "caches"
+needs = "bun"
+run = "bun pm cache rm"
+
+[[step]]
+name = "go"
+group = "caches"
+needs = "go"
+run = "go clean -cache"
+
+[[step]]
+name = "pip"
+group = "caches"
+needs = "pip3"
+run = "pip3 cache purge"
+
+# Downloads that tools fetch again when they need them
+
+[[step]]
+name = "puppeteer"
+group = "caches"
+paths = ["~/.cache/puppeteer"]
+
+[[step]]
+name = "node-gyp"
+group = "caches"
+paths = ["~/Library/Caches/node-gyp", "~/.cache/node-gyp"]
+
+[[step]]
+name = "hardhat"
+group = "caches"
+paths = ["~/Library/Caches/hardhat-nodejs"]
+
+# Xcode
+
+[[step]]
+name = "simulators"
+group = "xcode"
+needs = "xcrun"
+check = "xcrun simctl list devices unavailable | grep -q '('"
+run = "xcrun simctl delete unavailable"
+
+# Containers
+
+[[step]]
+name = "docker"
+group = "containers"
+needs = "docker"
+check = "docker info"
+run = "docker system prune -f && docker builder prune -f"
+note = "stopped containers, dangling images and the build cache"
+
+# Git
+
+[[step]]
+name = "worktrees"
+group = "git"
+needs = "git"
+worktrees = ["~/Projects", "~/projects", "~/Code", "~/code", "~/src", "~/dev", "~/Developer", "~/work", "~/repos", "~/git"]
+
+# Coding agents
+
+[[step]]
+name = "claude-sessions"
+group = "agents"
+paths = ["~/.claude/projects", "~/.claude/file-history", "~/.claude/shell-snapshots"]
+older_than_days = 30
+each = "file"
+
+[[step]]
+name = "claude-jobs"
+group = "agents"
+paths = ["~/.claude/jobs/*"]
+older_than_days = 30
+
+[[step]]
+name = "grok-sessions"
+group = "agents"
+paths = ["~/.grok/sessions"]
+older_than_days = 30
+each = "file"

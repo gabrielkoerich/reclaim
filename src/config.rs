@@ -1,0 +1,288 @@
+//! Cleanup steps, read from the built-in list and from the user's file.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+/// The steps that ship with the binary.
+const BUILT_IN: &str = include_str!("../steps.toml");
+
+/// One thing `reclaim` can clean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Step {
+    /// The name typed on the command line to pick this step.
+    pub(crate) name: String,
+    /// A name shared by related steps, also accepted on the command line.
+    pub(crate) group: Option<String>,
+    /// A program that must be on `PATH` for the step to apply.
+    pub(crate) needs: Option<String>,
+    /// A shell command that must succeed for the step to apply.
+    pub(crate) check: Option<String>,
+    pub(crate) action: Action,
+    pub(crate) consent: Consent,
+    /// A line shown with the step, for what the size cannot say.
+    pub(crate) note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action {
+    /// Runs a shell command, for tools that clean up after themselves.
+    Run(String),
+    /// Moves what the glob patterns match to the Trash. A leading `~` is the home folder.
+    Trash {
+        patterns: Vec<String>,
+        age: Option<Age>,
+    },
+    /// Moves git worktrees whose branch has landed to the Trash, in repositories under the roots.
+    Worktrees { roots: Vec<String> },
+}
+
+/// Keeps a step to what was last modified more than `days` ago.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Age {
+    pub(crate) days: u64,
+    pub(crate) each: Each,
+}
+
+/// What an [`Age`] cutoff is tested on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Each {
+    /// The entries the patterns match, taken whole.
+    #[default]
+    Entry,
+    /// The regular files under the entries the patterns match.
+    File,
+}
+
+/// When a step runs and whether it asks first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Consent {
+    /// Runs by default and follows the mode of the run.
+    #[default]
+    Default,
+    /// Runs by default and asks even with `--yes`.
+    AlwaysAsk,
+    /// Runs only when named on the command line.
+    OptIn,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFile {
+    #[serde(default)]
+    disable: Vec<String>,
+    #[serde(default)]
+    step: Vec<RawStep>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStep {
+    name: String,
+    group: Option<String>,
+    needs: Option<String>,
+    check: Option<String>,
+    run: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    worktrees: Vec<String>,
+    older_than_days: Option<u64>,
+    #[serde(default)]
+    each: Each,
+    #[serde(default)]
+    consent: Consent,
+    note: Option<String>,
+}
+
+impl TryFrom<RawStep> for Step {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: RawStep) -> Result<Self> {
+        let has_age = raw.older_than_days.is_some();
+        let action = match (raw.run, raw.paths.is_empty(), raw.worktrees.is_empty()) {
+            (Some(command), true, true) if !has_age => Action::Run(command),
+            (None, true, false) if !has_age => Action::Worktrees {
+                roots: raw.worktrees,
+            },
+            (None, false, true) => Action::Trash {
+                patterns: raw.paths,
+                age: raw.older_than_days.map(|days| Age {
+                    days,
+                    each: raw.each,
+                }),
+            },
+            (None, true, true) => bail!("step {}: set run, paths or worktrees", raw.name),
+            (Some(_), true, true) | (None, true, false) => {
+                bail!("step {}: older_than_days needs paths", raw.name)
+            }
+            _ => bail!(
+                "step {}: set only one of run, paths and worktrees",
+                raw.name
+            ),
+        };
+        Ok(Self {
+            name: raw.name,
+            group: raw.group,
+            needs: raw.needs,
+            check: raw.check,
+            action,
+            consent: raw.consent,
+            note: raw.note,
+        })
+    }
+}
+
+/// Where the user's steps live: `$XDG_CONFIG_HOME/reclaim/steps.toml`, or under `~/.config`.
+pub(crate) fn user_file(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
+    xdg_config_home
+        .map_or_else(|| home.join(".config"), Path::to_path_buf)
+        .join("reclaim")
+        .join("steps.toml")
+}
+
+/// Loads the built-in steps, then the user's file on top when it exists.
+pub(crate) fn load(user_file: &Path) -> Result<Vec<Step>> {
+    let user = match fs::read_to_string(user_file) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", user_file.display()));
+        }
+    };
+    merge(BUILT_IN, user.as_deref())
+        .with_context(|| format!("in the built-in steps or {}", user_file.display()))
+}
+
+/// A user step replaces the built-in one of the same name, a new name goes last, and every
+/// name in `disable` is dropped.
+fn merge(built_in: &str, user: Option<&str>) -> Result<Vec<Step>> {
+    let mut steps = parse(built_in)?.0;
+    let Some(user) = user else {
+        return Ok(steps);
+    };
+
+    let (user_steps, disable) = parse(user)?;
+    for step in user_steps {
+        match steps.iter_mut().find(|known| known.name == step.name) {
+            Some(known) => *known = step,
+            None => steps.push(step),
+        }
+    }
+    steps.retain(|step| !disable.contains(&step.name));
+    Ok(steps)
+}
+
+fn parse(text: &str) -> Result<(Vec<Step>, Vec<String>)> {
+    let file: RawFile = toml::from_str(text)?;
+    let steps: Vec<Step> = file
+        .step
+        .into_iter()
+        .map(Step::try_from)
+        .collect::<Result<_>>()?;
+    Ok((steps, file.disable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = r#"
+        [[step]]
+        name = "uv"
+        group = "caches"
+        needs = "uv"
+        run = "uv cache clean"
+
+        [[step]]
+        name = "puppeteer"
+        paths = ["~/.cache/puppeteer"]
+    "#;
+
+    #[test]
+    fn built_in_steps_are_valid_and_named_once() {
+        let steps = merge(BUILT_IN, None).unwrap();
+        assert!(steps.len() > 5, "the built-in list lost its steps");
+        let mut names: Vec<&str> = steps.iter().map(|step| step.name.as_str()).collect();
+        names.sort_unstable();
+        let total = names.len();
+        names.dedup();
+        assert_eq!(names.len(), total, "a built-in step name is used twice");
+    }
+
+    #[test]
+    fn user_file_replaces_adds_and_disables() {
+        let user = r#"
+            disable = ["puppeteer"]
+
+            [[step]]
+            name = "uv"
+            run = "uv cache prune"
+
+            [[step]]
+            name = "sessions"
+            paths = ["~/.agent/sessions"]
+            older_than_days = 30
+            each = "file"
+            consent = "always-ask"
+        "#;
+        let steps = merge(BASE, Some(user)).unwrap();
+        let names: Vec<&str> = steps.iter().map(|step| step.name.as_str()).collect();
+        assert_eq!(names, ["uv", "sessions"]);
+        assert_eq!(steps[0].action, Action::Run("uv cache prune".to_owned()));
+        assert_eq!(
+            steps[0].group, None,
+            "a replaced step keeps nothing of the old one"
+        );
+        assert_eq!(steps[1].consent, Consent::AlwaysAsk);
+        assert_eq!(
+            steps[1].action,
+            Action::Trash {
+                patterns: vec!["~/.agent/sessions".to_owned()],
+                age: Some(Age {
+                    days: 30,
+                    each: Each::File
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn a_step_needs_exactly_one_of_run_and_paths() {
+        let both = "[[step]]\nname = \"x\"\nrun = \"true\"\npaths = [\"~/x\"]\n";
+        let neither = "[[step]]\nname = \"x\"\n";
+        let typo = "[[step]]\nname = \"x\"\nrun = \"true\"\nolder_than = 3\n";
+        assert!(merge(both, None).is_err());
+        assert!(merge(neither, None).is_err());
+        assert!(merge(typo, None).is_err(), "an unknown key is an error");
+
+        let aged = "[[step]]\nname = \"x\"\nworktrees = [\"~/code\"]\nolder_than_days = 3\n";
+        let roots = "[[step]]\nname = \"x\"\nworktrees = [\"~/code\"]\n";
+        assert!(merge(aged, None).is_err(), "an age applies to paths only");
+        assert_eq!(
+            merge(roots, None).unwrap()[0].action,
+            Action::Worktrees {
+                roots: vec!["~/code".to_owned()]
+            }
+        );
+    }
+
+    #[test]
+    fn user_file_follows_xdg() {
+        let home = Path::new("/Users/someone");
+        assert_eq!(
+            user_file(home, None),
+            Path::new("/Users/someone/.config/reclaim/steps.toml")
+        );
+        assert_eq!(
+            user_file(home, Some(Path::new("/xdg"))),
+            Path::new("/xdg/reclaim/steps.toml")
+        );
+    }
+}

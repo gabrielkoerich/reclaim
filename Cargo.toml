@@ -1,0 +1,60 @@
+[package]
+name = "reclaim-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Find and free disk space on a developer machine, with real sizes for copy-on-write clones"
+license = "MIT"
+repository = "https://github.com/gabrielkoerich/reclaim"
+readme = "README.md"
+keywords = ["disk", "cleanup", "cache", "apfs", "copy-on-write"]
+categories = ["command-line-utilities", "filesystem"]
+
+[[bin]]
+name = "reclaim"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+panic_in_result_fn = "warn"
+missing_assert_message = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+string_add = "warn"
+wildcard_imports = "warn"
+absolute_paths = "warn"
+arbitrary_source_item_ordering = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+
+[dependencies]
+anyhow = "1"
+glob = "0.3"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+trash = { version = "5", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
