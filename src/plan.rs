@@ -9,17 +9,34 @@ use std::{
 
 use crate::{
     config::{Action, Age, Each, Step},
-    size::{self, Size},
-    worktrees::{self, Worktree},
+    guard::{Guard, Kind},
+    size::{self, Size, Tally},
+    worktrees::{self, Caution, Worktree},
 };
 
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+
+/// Whether what holds a key, a secret or uncommitted work is left alone or taken too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Care {
+    Careful,
+    Force,
+}
 
 /// A file or folder a step would move to the Trash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) path: PathBuf,
     pub(crate) size: Size,
+    /// A key or secret in it. Such a target is planned only with [`Care::Force`].
+    pub(crate) secret: Option<PathBuf>,
+}
+
+/// Something a step matched and left alone, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Kept {
+    pub(crate) path: PathBuf,
+    pub(crate) why: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +46,8 @@ pub(crate) enum Work {
     Trash(Vec<Target>),
     /// Worktrees to move to the Trash, each with its size, largest first.
     Worktrees(Vec<(Worktree, Size)>),
+    /// Everything the step matched was kept.
+    Nothing,
 }
 
 /// A step that applies to this machine, with what it would do.
@@ -36,13 +55,14 @@ pub(crate) enum Work {
 pub(crate) struct Plan {
     pub(crate) step: Step,
     pub(crate) work: Work,
+    pub(crate) kept: Vec<Kept>,
 }
 
 impl Plan {
     /// What the step would free, or `None` for a command, whose effect is not known ahead.
     pub(crate) fn size(&self) -> Option<Size> {
         match &self.work {
-            Work::Command(_) => None,
+            Work::Command(_) | Work::Nothing => None,
             Work::Trash(targets) => Some(targets.iter().map(|target| target.size).sum()),
             Work::Worktrees(worktrees) => Some(worktrees.iter().map(|(_, size)| *size).sum()),
         }
@@ -50,7 +70,8 @@ impl Plan {
 }
 
 /// Plans a step, or returns `None` when it does not apply or has nothing to remove.
-pub(crate) fn plan(step: &Step, home: &Path, now: SystemTime) -> Option<Plan> {
+pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> Option<Plan> {
+    let home = guard.home();
     if let Some(program) = &step.needs {
         find_program(program)?;
     }
@@ -67,58 +88,146 @@ pub(crate) fn plan(step: &Step, home: &Path, now: SystemTime) -> Option<Plan> {
         }
     }
 
-    let work = match &step.action {
-        Action::Run(command) => Work::Command(command.clone()),
+    let (work, kept) = match &step.action {
+        Action::Run(command) => (Work::Command(command.clone()), Vec::new()),
         Action::Trash { patterns, age } => {
-            let mut targets: Vec<Target> = matches(patterns, home)
-                .into_iter()
-                .flat_map(|path| aged(path, *age, now))
-                .map(|path| Target {
-                    size: size::measure(&path),
-                    path,
-                })
-                .collect();
-            if targets.is_empty() {
-                return None;
-            }
-            targets.sort_by(|a, b| {
-                let key = |target: &Target| (target.size.frees, target.size.allocated);
-                key(b).cmp(&key(a)).then_with(|| a.path.cmp(&b.path))
-            });
-            Work::Trash(targets)
+            plan_trash(trash_targets(patterns, *age, home, now), guard, care)
         }
-        Action::Worktrees { roots } => {
-            // Resolved, since ~/Projects and ~/projects are one folder on a case-insensitive volume
-            let mut roots: Vec<PathBuf> = roots
-                .iter()
-                .filter_map(|root| expand(root, home).canonicalize().ok())
-                .collect();
-            roots.sort();
-            roots.dedup();
-            let mut found: Vec<(Worktree, Size)> = worktrees::landed(&roots)
-                .into_iter()
-                .filter(|worktree| is_inside(&worktree.path, home))
-                .map(|worktree| {
-                    let size = size::measure(&worktree.path);
-                    (worktree, size)
-                })
-                .collect();
-            if found.is_empty() {
-                return None;
-            }
-            found.sort_by(|(a, a_size), (b, b_size)| {
-                b_size
-                    .frees
-                    .cmp(&a_size.frees)
-                    .then_with(|| a.path.cmp(&b.path))
-            });
-            Work::Worktrees(found)
-        }
+        Action::Worktrees { roots } => plan_worktrees(roots, guard, care),
     };
+    if work == Work::Nothing && kept.is_empty() {
+        return None;
+    }
     Some(Plan {
         step: step.clone(),
         work,
+        kept,
     })
+}
+
+/// Splits the targets into what may go and what stays, with the reason for each that stays.
+fn plan_trash(mut targets: Vec<Target>, guard: &Guard, care: Care) -> (Work, Vec<Kept>) {
+    let mut kept: Vec<Kept> = Vec::new();
+    targets.retain(|target| {
+        let refusal = guard.refusal(&target.path, Kind::Files);
+        let why = match (refusal, &target.secret, care) {
+            (Some(why), _, _) => why.to_owned(),
+            (None, Some(secret), Care::Careful) if *secret == target.path => {
+                "it is a key or secret, --force takes it".to_owned()
+            }
+            (None, Some(secret), Care::Careful) => {
+                let inside = secret.strip_prefix(&target.path).unwrap_or(secret);
+                format!(
+                    "it holds a key or secret ({}), --force takes it",
+                    inside.display()
+                )
+            }
+            _ => return true,
+        };
+        kept.push(Kept {
+            path: target.path.clone(),
+            why,
+        });
+        false
+    });
+    targets.sort_by(|a, b| {
+        let key = |target: &Target| (target.size.frees, target.size.allocated);
+        key(b).cmp(&key(a)).then_with(|| a.path.cmp(&b.path))
+    });
+    let work = if targets.is_empty() {
+        Work::Nothing
+    } else {
+        Work::Trash(targets)
+    };
+    (work, kept)
+}
+
+/// The landed worktrees under the roots that may go, and the ones that stay with the reason.
+fn plan_worktrees(roots: &[String], guard: &Guard, care: Care) -> (Work, Vec<Kept>) {
+    // Resolved, since ~/Projects and ~/projects are one folder on a case-insensitive volume
+    let mut roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|root| expand(root, guard.home()).canonicalize().ok())
+        .collect();
+    roots.sort();
+    roots.dedup();
+
+    let mut kept: Vec<Kept> = Vec::new();
+    let mut found: Vec<(Worktree, Size)> = Vec::new();
+    for worktree in worktrees::landed(&roots) {
+        let refusal = guard.refusal(&worktree.path, Kind::Worktree);
+        let why = match (refusal, worktree.caution, care) {
+            (Some(why), _, _) => why,
+            (None, Some(Caution::Changes), Care::Careful) => {
+                "it has uncommitted changes, --force takes it"
+            }
+            (None, Some(Caution::Secrets), Care::Careful) => {
+                "it has an ignored key or secret, --force takes it"
+            }
+            _ => {
+                let size = size::measure(&worktree.path);
+                found.push((worktree, size));
+                continue;
+            }
+        };
+        kept.push(Kept {
+            path: worktree.path,
+            why: why.to_owned(),
+        });
+    }
+    found.sort_by(|(a, a_size), (b, b_size)| {
+        b_size
+            .frees
+            .cmp(&a_size.frees)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let work = if found.is_empty() {
+        Work::Nothing
+    } else {
+        Work::Worktrees(found)
+    };
+    (work, kept)
+}
+
+/// What the patterns match, cut down by the age when the step has one.
+fn trash_targets(
+    patterns: &[String],
+    age: Option<Age>,
+    home: &Path,
+    now: SystemTime,
+) -> Vec<Target> {
+    let cutoff = age.map(|age| {
+        now.checked_sub(Duration::from_secs(age.days * SECONDS_PER_DAY))
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    });
+    let target = |path: PathBuf, tally: &Tally| Target {
+        size: tally.size(),
+        secret: tally.secret().map(Path::to_path_buf),
+        path,
+    };
+    let mut targets: Vec<Target> = Vec::new();
+    for path in matches(patterns, home) {
+        match (age.map(|age| age.each), cutoff) {
+            (Some(Each::File), Some(cutoff)) => {
+                for file in old_files(path, cutoff) {
+                    let tally = Tally::of(&file);
+                    targets.push(target(file, &tally));
+                }
+            }
+            (Some(Each::Entry), Some(cutoff)) => {
+                // The newest change anywhere inside, a folder's own date misses those
+                let tally = Tally::of(&path);
+                if tally.newest().is_some_and(|newest| newest < cutoff) {
+                    targets.push(target(path, &tally));
+                }
+            }
+            _ => {
+                let tally = Tally::of(&path);
+                targets.push(target(path, &tally));
+            }
+        }
+    }
+    targets
 }
 
 fn find_program(program: &str) -> Option<PathBuf> {
@@ -136,14 +245,7 @@ fn expand(pattern: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// Strictly inside the home folder, with no `..` to climb back out.
-fn is_inside(path: &Path, home: &Path) -> bool {
-    path.starts_with(home)
-        && path != home
-        && !path.components().any(|part| part.as_os_str() == "..")
-}
-
-/// Expands the patterns, keeping only what exists strictly inside the home folder.
+/// Expands the patterns. The guard decides later which matches may go.
 fn matches(patterns: &[String], home: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
     for pattern in patterns {
@@ -155,38 +257,12 @@ fn matches(patterns: &[String], home: &Path) -> Vec<PathBuf> {
             continue;
         };
         for path in paths.flatten() {
-            if is_inside(&path, home) && !found.contains(&path) {
+            if !found.contains(&path) {
                 found.push(path);
             }
         }
     }
     found
-}
-
-/// Applies the age cutoff to one match: the match itself, or the old files under it.
-fn aged(path: PathBuf, age: Option<Age>, now: SystemTime) -> Vec<PathBuf> {
-    let Some(age) = age else {
-        return vec![path];
-    };
-    let cutoff = now
-        .checked_sub(Duration::from_secs(age.days * SECONDS_PER_DAY))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    match age.each {
-        Each::Entry => {
-            if is_older(&path, cutoff) {
-                vec![path]
-            } else {
-                Vec::new()
-            }
-        }
-        Each::File => old_files(path, cutoff),
-    }
-}
-
-fn is_older(path: &Path, cutoff: SystemTime) -> bool {
-    fs::symlink_metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .is_ok_and(|modified| modified < cutoff)
 }
 
 fn old_files(root: PathBuf, cutoff: SystemTime) -> Vec<PathBuf> {
@@ -214,6 +290,10 @@ mod tests {
 
     use super::*;
     use crate::config::Consent;
+
+    fn guard(home: &Path) -> Guard {
+        Guard::new(home.to_path_buf(), None)
+    }
 
     const DAY: Duration = Duration::from_secs(SECONDS_PER_DAY);
 
@@ -259,16 +339,99 @@ mod tests {
         let now = SystemTime::now();
         write(&home.join(".cache/puppeteer/chrome/bin"), 0, now);
 
-        let plan = plan(&trash_step(&["~/.cache/puppeteer"], None), &home, now).unwrap();
+        let plan = plan(
+            &trash_step(&["~/.cache/puppeteer"], None),
+            &guard(&home),
+            now,
+            Care::Careful,
+        )
+        .unwrap();
         assert_eq!(target_paths(&plan), [home.join(".cache/puppeteer")]);
         assert!(plan.size().unwrap().allocated > 0);
+    }
+
+    #[test]
+    fn a_match_the_guard_refuses_is_left_out() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let now = SystemTime::now();
+        write(&home.join("Documents/taxes/2026.pdf"), 400, now);
+        write(&home.join("code/project/.git/HEAD"), 400, now);
+        write(&home.join(".cache/tool/blob"), 400, now);
+
+        let step = trash_step(
+            &["~/Documents/*", "~/Documents", "~/code/*", "~/.cache/*"],
+            None,
+        );
+        let plan = plan(&step, &guard(&home), now, Care::Careful).unwrap();
+        assert_eq!(target_paths(&plan), [home.join(".cache/tool")]);
+        let mut kept: Vec<&Path> = plan.kept.iter().map(|kept| &*kept.path).collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                home.join("Documents"),
+                home.join("Documents/taxes"),
+                home.join("code/project")
+            ],
+            "each refusal is reported"
+        );
+    }
+
+    #[test]
+    fn a_key_is_kept_unless_forced() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let now = SystemTime::now();
+        write(&home.join(".cache/tool/blob"), 400, now);
+        write(&home.join(".cache/vault/deep/id_ed25519"), 400, now);
+        write(&home.join(".cache/vault/deep/notes"), 400, now);
+        write(&home.join(".cache/backup.age"), 400, now);
+        let step = trash_step(&["~/.cache/*"], None);
+
+        let careful = plan(&step, &guard(&home), now, Care::Careful).unwrap();
+        assert_eq!(target_paths(&careful), [home.join(".cache/tool")]);
+        let reasons: Vec<&str> = careful.kept.iter().map(|kept| &*kept.why).collect();
+        assert_eq!(
+            reasons,
+            [
+                "it is a key or secret, --force takes it",
+                "it holds a key or secret (deep/id_ed25519), --force takes it"
+            ]
+        );
+
+        let forced = plan(&step, &guard(&home), now, Care::Force).unwrap();
+        assert_eq!(
+            target_paths(&forced),
+            [
+                home.join(".cache/backup.age"),
+                home.join(".cache/tool"),
+                home.join(".cache/vault")
+            ]
+        );
+        assert_eq!(forced.kept, [], "force leaves no key behind");
+    }
+
+    #[test]
+    fn force_never_lifts_a_refusal_of_the_guard() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let now = SystemTime::now();
+        write(&home.join("Documents/taxes/2026.pdf"), 400, now);
+        let step = trash_step(&["~/Documents/*", "~/Documents"], None);
+        let forced = plan(&step, &guard(&home), now, Care::Force).unwrap();
+        assert_eq!(forced.work, Work::Nothing);
+        assert_eq!(forced.kept.len(), 2);
     }
 
     #[test]
     fn nothing_matched_is_no_plan() {
         let home = tempfile::tempdir().unwrap();
         let step = trash_step(&["~/.cache/missing"], None);
-        assert_eq!(plan(&step, home.path(), SystemTime::now()), None);
+        assert_eq!(
+            plan(&step, &guard(home.path()), SystemTime::now(), Care::Careful),
+            None
+        );
     }
 
     #[test]
@@ -285,7 +448,13 @@ mod tests {
             &["~/../secret", outside.to_str().unwrap(), "~/", "~/."],
             None,
         );
-        assert_eq!(plan(&step, &home, now), None);
+        let plan = plan(&step, &guard(&home), now, Care::Careful).unwrap();
+        assert_eq!(plan.work, Work::Nothing);
+        assert!(
+            plan.kept.iter().any(|kept| kept.path == outside),
+            "{:?}",
+            plan.kept
+        );
     }
 
     #[test]
@@ -301,7 +470,13 @@ mod tests {
             days: 30,
             each: Each::File,
         };
-        let plan = plan(&trash_step(&["~/sessions"], Some(age)), &home, now).unwrap();
+        let plan = plan(
+            &trash_step(&["~/sessions"], Some(age)),
+            &guard(&home),
+            now,
+            Care::Careful,
+        )
+        .unwrap();
         assert_eq!(
             target_paths(&plan),
             [
@@ -312,12 +487,22 @@ mod tests {
     }
 
     #[test]
-    fn each_entry_judges_the_match_itself() {
+    fn each_entry_takes_a_folder_only_when_nothing_inside_is_recent() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
         let now = SystemTime::now();
-        write(&home.join("jobs/old/file"), 0, now);
+        let age_all = |folder: &Path| {
+            for path in [folder.to_path_buf(), folder.parent().unwrap().to_path_buf()] {
+                File::open(path)
+                    .unwrap()
+                    .set_modified(now - DAY * 45)
+                    .unwrap();
+            }
+        };
+        write(&home.join("jobs/old/file"), 45, now);
         write(&home.join("jobs/new/file"), 0, now);
+        write(&home.join("jobs/old-folder-new-file/deep/file"), 0, now);
+        age_all(&home.join("jobs/old-folder-new-file/deep"));
         File::open(home.join("jobs/old"))
             .unwrap()
             .set_modified(now - DAY * 45)
@@ -327,7 +512,13 @@ mod tests {
             days: 30,
             each: Each::Entry,
         };
-        let plan = plan(&trash_step(&["~/jobs/*"], Some(age)), &home, now).unwrap();
+        let plan = plan(
+            &trash_step(&["~/jobs/*"], Some(age)),
+            &guard(&home),
+            now,
+            Care::Careful,
+        )
+        .unwrap();
         assert_eq!(target_paths(&plan), [home.join("jobs/old")]);
     }
 
@@ -339,14 +530,14 @@ mod tests {
         step.action = Action::Run("true".to_owned());
 
         step.needs = Some("no-such-program-reclaim-test".to_owned());
-        assert_eq!(plan(&step, home.path(), now), None);
+        assert_eq!(plan(&step, &guard(home.path()), now, Care::Careful), None);
 
         step.needs = Some("sh".to_owned());
         step.check = Some("exit 1".to_owned());
-        assert_eq!(plan(&step, home.path(), now), None);
+        assert_eq!(plan(&step, &guard(home.path()), now, Care::Careful), None);
 
         step.check = Some("exit 0".to_owned());
-        let planned = plan(&step, home.path(), now).unwrap();
+        let planned = plan(&step, &guard(home.path()), now, Care::Careful).unwrap();
         assert_eq!(planned.work, Work::Command("true".to_owned()));
         assert_eq!(planned.size(), None);
     }

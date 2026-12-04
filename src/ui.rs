@@ -3,14 +3,18 @@
 use std::{
     fmt::Write as _,
     fs::File,
-    io::{self, BufRead, BufReader, Write as _},
+    io::{self, BufRead, BufReader, IsTerminal, Write as _},
+    mem::MaybeUninit,
     path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::size::{Human, Size};
-
-/// The colors of the flag, as 256-color codes, one per character of a title.
-const RAINBOW: [u8; 8] = [196, 208, 226, 46, 51, 33, 129, 201];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Color {
@@ -53,16 +57,9 @@ impl Paint {
         self.wrap("38;5;213", text)
     }
 
-    pub(crate) fn rainbow(self, text: &str) -> String {
-        if self.0 == Color::Off {
-            return text.to_owned();
-        }
-        let mut painted = String::new();
-        for (character, color) in text.chars().zip(RAINBOW.iter().cycle()) {
-            let _ = write!(painted, "\x1b[1;38;5;{color}m{character}");
-        }
-        painted.push_str("\x1b[0m");
-        painted
+    /// Bold green, as cargo prints `Compiling` and `Installing`.
+    pub(crate) fn title(self, text: &str) -> String {
+        self.wrap("1;32", text)
     }
 
     /// `18.2G`, or `18.2G (frees 3.1G)` when clones outside keep most of the blocks.
@@ -85,6 +82,133 @@ pub(crate) fn say(line: &str) {
 /// Prints a line to standard error, for progress and errors.
 pub(crate) fn note(line: &str) {
     let _ = writeln!(io::stderr(), "{line}");
+}
+
+/// The frames of the loader, one braille dot moving around a cell.
+const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+const FRAME_TIME: Duration = Duration::from_millis(80);
+
+/// How many names still being measured the loader shows.
+const SHOWN_PENDING: usize = 3;
+
+#[derive(Debug)]
+struct Progress {
+    stopped: AtomicBool,
+    total: usize,
+    pending: Mutex<Vec<String>>,
+}
+
+/// A loader on standard error that counts what is measured and names what is still running.
+#[derive(Debug)]
+pub(crate) struct Spinner {
+    progress: Arc<Progress>,
+    animation: Option<JoinHandle<()>>,
+}
+
+impl Spinner {
+    /// Starts the loader. Without a terminal it prints one line and stays quiet.
+    pub(crate) fn start(names: Vec<String>, paint: Paint) -> Self {
+        let progress = Arc::new(Progress {
+            stopped: AtomicBool::new(false),
+            total: names.len(),
+            pending: Mutex::new(names),
+        });
+        if !io::stderr().is_terminal() {
+            note("measuring...");
+            return Self {
+                progress,
+                animation: None,
+            };
+        }
+        let animation = {
+            let progress = Arc::clone(&progress);
+            thread::spawn(move || animate(&progress, paint))
+        };
+        Self {
+            progress,
+            animation: Some(animation),
+        }
+    }
+
+    /// Marks one name as measured.
+    pub(crate) fn done(&self, name: &str) {
+        let mut pending = self.progress.pending.lock().expect("loader lock poisoned");
+        if let Some(index) = pending.iter().position(|waiting| waiting == name) {
+            pending.remove(index);
+        }
+    }
+
+    /// Stops the loader and clears its line.
+    pub(crate) fn finish(mut self) {
+        self.progress.stopped.store(true, Ordering::Relaxed);
+        if let Some(animation) = self.animation.take() {
+            let _ = animation.join();
+        }
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.progress.stopped.store(true, Ordering::Relaxed);
+    }
+}
+
+fn animate(progress: &Progress, paint: Paint) {
+    let mut error = io::stderr();
+    for frame in FRAMES.iter().cycle() {
+        if progress.stopped.load(Ordering::Relaxed) {
+            break;
+        }
+        let (measured, names) = {
+            let pending = progress.pending.lock().expect("loader lock poisoned");
+            let mut names = pending
+                .iter()
+                .take(SHOWN_PENDING)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if pending.len() > SHOWN_PENDING {
+                let _ = write!(names, " and {} more", pending.len() - SHOWN_PENDING);
+            }
+            (progress.total - pending.len(), names)
+        };
+        let frame = paint.title(&frame.to_string());
+        let line = format!(
+            "measuring {measured}/{}  {}",
+            progress.total,
+            paint.dim(&names)
+        );
+        let _ = write!(error, "\r\x1b[2K{frame} {line}");
+        let _ = error.flush();
+        thread::sleep(FRAME_TIME);
+    }
+    let _ = write!(error, "\r\x1b[2K");
+    let _ = error.flush();
+}
+
+/// The local date of `time` as `2026-12-04`, or a dash when the clock cannot give one.
+pub(crate) fn date(time: Option<SystemTime>) -> String {
+    let seconds = time
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|since| libc::time_t::try_from(since.as_secs()).ok());
+    let Some(seconds) = seconds else {
+        return "-".to_owned();
+    };
+    let mut local = MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: both pointers are to live values of the types localtime_r expects
+    let filled = unsafe { libc::localtime_r(&raw const seconds, local.as_mut_ptr()) };
+    if filled.is_null() {
+        return "-".to_owned();
+    }
+    // SAFETY: localtime_r returned its buffer, so it filled it
+    let local = unsafe { local.assume_init() };
+    format!(
+        "{:04}-{:02}-{:02}",
+        local.tm_year + 1900,
+        local.tm_mon + 1,
+        local.tm_mday
+    )
 }
 
 /// The path with the home folder written as `~`.
@@ -155,13 +279,22 @@ mod tests {
     }
 
     #[test]
+    fn date_is_a_local_calendar_day() {
+        let noon = UNIX_EPOCH + Duration::from_secs(365 * 24 * 60 * 60 + 12 * 60 * 60);
+        assert_eq!(
+            date(Some(noon)),
+            "1971-01-01",
+            "noon is the same day in most time zones"
+        );
+        assert_eq!(date(None), "-");
+    }
+
+    #[test]
     fn no_escape_codes_without_color() {
-        let paint = Paint(Color::Off);
-        assert_eq!(paint.rainbow("caches"), "caches");
-        assert!(
-            Paint(Color::On)
-                .rainbow("caches")
-                .contains("\x1b[1;38;5;196mc")
+        assert_eq!(Paint(Color::Off).title("reclaim"), "reclaim");
+        assert_eq!(
+            Paint(Color::On).title("reclaim"),
+            "\x1b[1;32mreclaim\x1b[0m"
         );
     }
 

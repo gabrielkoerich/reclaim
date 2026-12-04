@@ -78,7 +78,17 @@ struct RawFile {
     #[serde(default)]
     disable: Vec<String>,
     #[serde(default)]
+    protect: Vec<String>,
+    #[serde(default)]
     step: Vec<RawStep>,
+}
+
+/// Everything read from the built-in list and the user's file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Config {
+    pub(crate) steps: Vec<Step>,
+    /// Folders the user wants left alone, as written. A leading `~` is the home folder.
+    pub(crate) protect: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,7 +158,7 @@ pub(crate) fn user_file(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf 
 }
 
 /// Loads the built-in steps, then the user's file on top when it exists.
-pub(crate) fn load(user_file: &Path) -> Result<Vec<Step>> {
+pub(crate) fn load(user_file: &Path) -> Result<Config> {
     let user = match fs::read_to_string(user_file) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -161,32 +171,42 @@ pub(crate) fn load(user_file: &Path) -> Result<Vec<Step>> {
 }
 
 /// A user step replaces the built-in one of the same name, a new name goes last, and every
-/// name in `disable` is dropped.
-fn merge(built_in: &str, user: Option<&str>) -> Result<Vec<Step>> {
-    let mut steps = parse(built_in)?.0;
+/// name in `disable` is dropped. Protected folders add up.
+fn merge(built_in: &str, user: Option<&str>) -> Result<Config> {
+    let (mut config, _) = parse(built_in)?;
     let Some(user) = user else {
-        return Ok(steps);
+        return Ok(config);
     };
 
-    let (user_steps, disable) = parse(user)?;
-    for step in user_steps {
-        match steps.iter_mut().find(|known| known.name == step.name) {
+    let (theirs, disable) = parse(user)?;
+    for step in theirs.steps {
+        match config
+            .steps
+            .iter_mut()
+            .find(|known| known.name == step.name)
+        {
             Some(known) => *known = step,
-            None => steps.push(step),
+            None => config.steps.push(step),
         }
     }
-    steps.retain(|step| !disable.contains(&step.name));
-    Ok(steps)
+    config.steps.retain(|step| !disable.contains(&step.name));
+    config.protect.extend(theirs.protect);
+    Ok(config)
 }
 
-fn parse(text: &str) -> Result<(Vec<Step>, Vec<String>)> {
+/// The steps and protected folders of one file, and the names it disables.
+fn parse(text: &str) -> Result<(Config, Vec<String>)> {
     let file: RawFile = toml::from_str(text)?;
     let steps: Vec<Step> = file
         .step
         .into_iter()
         .map(Step::try_from)
         .collect::<Result<_>>()?;
-    Ok((steps, file.disable))
+    let config = Config {
+        steps,
+        protect: file.protect,
+    };
+    Ok((config, file.disable))
 }
 
 #[cfg(test)]
@@ -207,7 +227,7 @@ mod tests {
 
     #[test]
     fn built_in_steps_are_valid_and_named_once() {
-        let steps = merge(BUILT_IN, None).unwrap();
+        let steps = merge(BUILT_IN, None).unwrap().steps;
         assert!(steps.len() > 5, "the built-in list lost its steps");
         let mut names: Vec<&str> = steps.iter().map(|step| step.name.as_str()).collect();
         names.sort_unstable();
@@ -220,6 +240,7 @@ mod tests {
     fn user_file_replaces_adds_and_disables() {
         let user = r#"
             disable = ["puppeteer"]
+            protect = ["~/Vault", "~/work/client"]
 
             [[step]]
             name = "uv"
@@ -232,7 +253,10 @@ mod tests {
             each = "file"
             consent = "always-ask"
         "#;
-        let steps = merge(BASE, Some(user)).unwrap();
+        let config = merge(BASE, Some(user)).unwrap();
+        assert_eq!(config.protect, ["~/Vault", "~/work/client"]);
+        assert_eq!(merge(BASE, None).unwrap().protect, [] as [&str; 0]);
+        let steps = config.steps;
         let names: Vec<&str> = steps.iter().map(|step| step.name.as_str()).collect();
         assert_eq!(names, ["uv", "sessions"]);
         assert_eq!(steps[0].action, Action::Run("uv cache prune".to_owned()));
@@ -266,7 +290,7 @@ mod tests {
         let roots = "[[step]]\nname = \"x\"\nworktrees = [\"~/code\"]\n";
         assert!(merge(aged, None).is_err(), "an age applies to paths only");
         assert_eq!(
-            merge(roots, None).unwrap()[0].action,
+            merge(roots, None).unwrap().steps[0].action,
             Action::Worktrees {
                 roots: vec!["~/code".to_owned()]
             }

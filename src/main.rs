@@ -1,7 +1,9 @@
 //! Finds and frees disk space on a developer machine.
 
 mod config;
+mod guard;
 mod plan;
+mod secrets;
 mod size;
 mod ui;
 mod worktrees;
@@ -10,8 +12,8 @@ use std::{
     cmp::Reverse,
     env,
     ffi::CString,
-    fs,
-    io::{self, IsTerminal},
+    fs::{self, File},
+    io::{self, IsTerminal, Write as _},
     mem::MaybeUninit,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -26,14 +28,15 @@ use trash::macos::{DeleteMethod, TrashContextExtMacos};
 
 use crate::{
     config::{Consent, Step},
-    plan::{Plan, Target, Work},
+    guard::{Guard, Kind},
+    plan::{Care, Kept, Plan, Target, Work},
     size::{Human, Size, Tally},
-    ui::{Color, Paint},
-    worktrees::Landed,
+    ui::{Color, Paint, Spinner},
+    worktrees::{Caution, Landed},
 };
 
 const USAGE: &str = "\
-usage: reclaim [-n | --yes] [--min SIZE] [--empty-trash] [name ...]
+usage: reclaim [-n | --yes] [--force] [--min SIZE] [--empty-trash] [name ...]
        reclaim du [-s] [path ...]
        reclaim --list
 
@@ -41,6 +44,7 @@ Asks before each step. Files go to the Trash.
 
   -n, --dry-run   print the plan and change nothing
   -y, --yes       do every step without asking, except the ones marked always-ask
+  -f, --force     also take what holds a key or secret, and merged worktrees with changes
       --min SIZE  skip what frees less, such as 500M or 1G
       --empty-trash  empty the Trash at the end
       --list      list the steps and stop
@@ -53,6 +57,7 @@ reclaim du lists what is in a folder, largest first, with three sizes:
   du     blocks allocated, as du counts them, every clone in full
   real   the same with blocks shared inside the entry counted once
   frees  what removing the entry gives back
+  modified  the last day anything in the entry changed
   -s     one line per path, not one per entry in it";
 
 /// How many targets of one step are listed before the rest share a line.
@@ -92,6 +97,7 @@ enum Request {
 
 #[derive(Debug)]
 struct Clean {
+    care: Care,
     mode: Mode,
     trash: Trash,
     min: u64,
@@ -101,6 +107,7 @@ struct Clean {
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
     let mut clean = Clean {
         mode: Mode::Ask,
+        care: Care::Careful,
         trash: Trash::Keep,
         min: 0,
         names: Vec::new(),
@@ -116,6 +123,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
             "-n" | "--dry-run" => clean.mode = Mode::DryRun,
             "-y" | "--yes" => clean.mode = Mode::Yes,
             "--ask" => clean.mode = Mode::Ask,
+            "-f" | "--force" => clean.care = Care::Force,
             "--empty-trash" => clean.trash = Trash::Empty,
             "--list" => list = true,
             "--min" => {
@@ -206,7 +214,7 @@ fn free_text(home: &Path) -> String {
 
 struct Session {
     mode: Mode,
-    home: PathBuf,
+    guard: Guard,
     tty: PathBuf,
     paint: Paint,
 }
@@ -233,6 +241,33 @@ impl Session {
         }
     }
 
+    fn kept(&self, path: &Path, why: &str) {
+        let kept = self.paint.red("kept");
+        ui::say(&format!(
+            "  {kept} {}: {why}",
+            ui::short(path, self.guard.home())
+        ));
+    }
+
+    /// Moves the paths the guard still allows to the Trash, and logs each one.
+    fn trash(&self, paths: &[&Path], kind: Kind) {
+        let mut allowed: Vec<&Path> = Vec::new();
+        for &path in paths {
+            match self.guard.refusal(path, kind) {
+                Some(why) => self.kept(path, why),
+                None if fs::symlink_metadata(path).is_err() => self.kept(path, "it is gone"),
+                None => allowed.push(path),
+            }
+        }
+        if allowed.is_empty() {
+            return;
+        }
+        match move_to_trash(&allowed) {
+            Ok(()) => log_trashed(self.guard.home(), &allowed),
+            Err(error) => ui::say(&format!("  {} {error}", self.paint.red("failed:"))),
+        }
+    }
+
     fn describe_targets(&self, targets: &[Target]) {
         if targets.len() == 1 {
             return;
@@ -246,7 +281,7 @@ impl Session {
             ui::say(&format!(
                 "      {}  {}",
                 self.paint.size(target.size),
-                ui::short(&target.path, &self.home)
+                ui::short(&target.path, self.guard.home())
             ));
         }
         let rest = targets.len() - listed.len();
@@ -255,12 +290,34 @@ impl Session {
         }
     }
 
+    /// Says what a step matched and left alone, so a refusal is never silent.
+    fn describe_kept(&self, step: &Step, kept: &[Kept]) {
+        for kept in kept.iter().take(LISTED_TARGETS) {
+            ui::say(&format!(
+                "  {} {} {}: {}",
+                self.paint.dim("kept"),
+                self.paint.bold(&step.name),
+                ui::short(&kept.path, self.guard.home()),
+                self.paint.dim(&kept.why)
+            ));
+        }
+        if kept.len() > LISTED_TARGETS {
+            let rest = kept.len() - LISTED_TARGETS;
+            ui::say(&format!("  {} and {rest} more", self.paint.dim("kept")));
+        }
+    }
+
     fn run(&self, plan: &Plan) {
         let step = &plan.step;
+        self.describe_kept(step, &plan.kept);
+        if plan.work == Work::Nothing {
+            return;
+        }
         if let Some(note) = &step.note {
             ui::say(&format!("  {}", self.paint.dim(note)));
         }
         match &plan.work {
+            Work::Nothing => {}
             Work::Command(command) => {
                 let what = format!("run {}: {command}", self.paint.bold(&step.name));
                 if self.agree(step.consent, &what) {
@@ -269,9 +326,15 @@ impl Session {
             }
             Work::Trash(targets) => {
                 self.describe_targets(targets);
+                // Only a forced plan has these, and the user must see what the force takes
+                for target in targets.iter().filter(|target| target.secret.is_some()) {
+                    let place = ui::short(&target.path, self.guard.home());
+                    let warning = self.paint.red("holds a key or secret");
+                    ui::say(&format!("      {place} {warning}"));
+                }
                 let total = targets.iter().map(|target| target.size).sum();
                 let place = match targets.as_slice() {
-                    [only] => ui::short(&only.path, &self.home),
+                    [only] => ui::short(&only.path, self.guard.home()),
                     many => format!("{} items", many.len()),
                 };
                 let what = format!(
@@ -281,7 +344,7 @@ impl Session {
                 );
                 if self.agree(step.consent, &what) {
                     let paths: Vec<&Path> = targets.iter().map(|target| &*target.path).collect();
-                    trash(&paths, self.paint);
+                    self.trash(&paths, Kind::Files);
                 }
             }
             Work::Worktrees(worktrees) => {
@@ -290,10 +353,15 @@ impl Session {
                         Landed::Merged => "merged",
                         Landed::Squashed => "squashed",
                     };
+                    let caution = match worktree.caution {
+                        None => String::new(),
+                        Some(Caution::Changes) => self.paint.red(" has changes"),
+                        Some(Caution::Secrets) => self.paint.red(" has an ignored key or secret"),
+                    };
                     ui::say(&format!(
-                        "      {}  {} {}",
+                        "      {}  {} {}{caution}",
                         self.paint.size(*size),
-                        ui::short(&worktree.path, &self.home),
+                        ui::short(&worktree.path, self.guard.home()),
                         self.paint.dim(&format!("({landed} {})", worktree.branch))
                     ));
                 }
@@ -308,11 +376,18 @@ impl Session {
                     self.paint.bold(&step.name)
                 );
                 if self.agree(step.consent, &what) {
-                    let paths: Vec<&Path> = worktrees
-                        .iter()
-                        .map(|(worktree, _)| &*worktree.path)
-                        .collect();
-                    trash(&paths, self.paint);
+                    // Asked again, the answer can come long after the plan. What the plan showed
+                    // may go, anything new to lose keeps the worktree
+                    let mut ready: Vec<&Path> = Vec::new();
+                    for (worktree, _) in worktrees {
+                        let now = worktrees::caution(&worktree.path);
+                        if now.is_none() || now == worktree.caution {
+                            ready.push(&worktree.path);
+                        } else {
+                            self.kept(&worktree.path, "it changed since the plan");
+                        }
+                    }
+                    self.trash(&ready, Kind::Worktree);
                     let mut repositories: Vec<&Path> = worktrees
                         .iter()
                         .map(|(worktree, _)| &*worktree.repository)
@@ -322,7 +397,7 @@ impl Session {
                     for repository in repositories {
                         if !worktrees::prune(repository) {
                             let failed = self.paint.red("failed:");
-                            let place = ui::short(repository, &self.home);
+                            let place = ui::short(repository, self.guard.home());
                             ui::say(&format!("  {failed} git worktree prune in {place}"));
                         }
                     }
@@ -342,21 +417,36 @@ fn run_command(command: &str, paint: Paint) {
 }
 
 #[cfg(target_os = "macos")]
-fn trash(paths: &[&Path], paint: Paint) {
+fn move_to_trash(paths: &[&Path]) -> Result<(), String> {
     // Finder is the default and needs automation permission, the file manager does not
     let mut context = trash::TrashContext::default();
     context.set_delete_method(DeleteMethod::NsFileManager);
-    if let Err(error) = context.delete_all(paths) {
-        ui::say(&format!("  {} {error}", paint.red("failed:")));
-    }
+    context.delete_all(paths).map_err(|error| error.to_string())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn trash(_paths: &[&Path], paint: Paint) {
-    let failed = paint.red("failed:");
-    ui::say(&format!(
-        "  {failed} the Trash is only supported on macOS for now"
-    ));
+fn move_to_trash(_paths: &[&Path]) -> Result<(), String> {
+    Err("the Trash is only supported on macOS for now".to_owned())
+}
+
+/// Appends what went to the Trash to `~/.local/state/reclaim/trashed.log`, to trace a mistake.
+fn log_trashed(home: &Path, paths: &[&Path]) {
+    let folder = home.join(".local/state/reclaim");
+    let today = ui::date(Some(SystemTime::now()));
+    let written = fs::create_dir_all(&folder).and_then(|()| {
+        let mut log = File::options()
+            .create(true)
+            .append(true)
+            .open(folder.join("trashed.log"))?;
+        paths
+            .iter()
+            .try_for_each(|path| writeln!(log, "{today}\t{}", path.display()))
+    });
+    if let Err(error) = written {
+        ui::note(&format!(
+            "could not write the log of trashed paths: {error}"
+        ));
+    }
 }
 
 fn empty_trash(paint: Paint) {
@@ -373,7 +463,8 @@ fn empty_trash(paint: Paint) {
     }
 }
 
-fn list(steps: &[Step], paint: Paint) {
+fn list(steps: &[Step], guard: &Guard, paint: Paint) {
+    ui::say(&paint.title("Steps"));
     for step in steps {
         let group = step.group.as_deref().unwrap_or("-");
         let consent = match step.consent {
@@ -388,13 +479,23 @@ fn list(steps: &[Step], paint: Paint) {
             paint.dim(consent)
         ));
     }
+
+    ui::say(&format!("\n{}", paint.title("Protected")));
+    for folder in guard.protected() {
+        let yours = paint.dim("  from your steps file");
+        ui::say(&format!("{}{yours}", ui::short(folder, guard.home())));
+    }
+    for folder in guard::PERSONAL {
+        ui::say(&format!("~/{folder}"));
+    }
+    ui::say(&paint.dim("and the home folder, each top-level folder of it, and every git checkout"));
 }
 
 /// Lists the paths, or what is in them, largest first by what removing each one frees.
 fn du(depth: Depth, paths: &[PathBuf], home: &Path, paint: Paint) {
-    let mut rows: Vec<(String, Size)> = Vec::new();
+    let mut rows: Vec<(String, Size, Option<SystemTime>)> = Vec::new();
     let mut total = Tally::default();
-    ui::note(&paint.dim("measuring..."));
+    let mut listed: Vec<PathBuf> = Vec::new();
     for path in paths {
         if fs::symlink_metadata(path).is_err() {
             ui::note(&format!(
@@ -410,62 +511,79 @@ fn du(depth: Depth, paths: &[PathBuf], home: &Path, paint: Paint) {
             }
             _ => vec![path.clone()],
         };
-        for entry in entries {
-            let tally = Tally::of(&entry);
-            let name = match (depth, entry.file_name()) {
-                (Depth::Entries, Some(name)) if paths.len() == 1 => {
-                    name.to_string_lossy().into_owned()
-                }
-                _ => ui::short(&entry, home),
-            };
-            let name = if entry.is_dir() && !entry.is_symlink() {
-                format!("{name}/")
-            } else {
-                name
-            };
-            rows.push((name, tally.size()));
-            total.merge(tally);
-        }
+        listed.extend(entries);
     }
-    rows.sort_by(|(a_name, a), (b_name, b)| {
+
+    let label = |entry: &Path| ui::short(entry, home);
+    let spinner = Spinner::start(listed.iter().map(|entry| label(entry)).collect(), paint);
+    for entry in listed {
+        let tally = Tally::of(&entry);
+        spinner.done(&label(&entry));
+        let name = match (depth, entry.file_name()) {
+            (Depth::Entries, Some(name)) if paths.len() == 1 => name.to_string_lossy().into_owned(),
+            _ => ui::short(&entry, home),
+        };
+        let name = if entry.is_dir() && !entry.is_symlink() {
+            format!("{name}/")
+        } else {
+            name
+        };
+        rows.push((name, tally.size(), tally.newest()));
+        total.merge(tally);
+    }
+    spinner.finish();
+
+    rows.sort_by(|(a_name, a, _), (b_name, b, _)| {
         let key = |size: &Size| (size.frees, size.unique, size.allocated);
         key(b).cmp(&key(a)).then_with(|| a_name.cmp(b_name))
     });
 
-    let header = format!("{:>7} {:>7} {:>7}", "du", "real", "frees");
+    let header = format!(
+        "{:>7} {:>7} {:>7}  {:<10}",
+        "du", "real", "frees", "modified"
+    );
     ui::say(&paint.dim(&header));
-    let line = |name: &str, size: Size| {
+    let line = |name: &str, size: Size, modified: Option<SystemTime>| {
         let allocated = paint.dim(&format!("{:>7}", Human(size.allocated)));
         let unique = format!("{:>7}", Human(size.unique));
         let frees = paint.yellow(&format!("{:>7}", Human(size.frees)));
-        ui::say(&format!("{allocated} {unique} {frees}  {name}"));
+        let modified = paint.dim(&format!("{:<10}", ui::date(modified)));
+        ui::say(&format!("{allocated} {unique} {frees}  {modified}  {name}"));
     };
-    for (name, size) in &rows {
-        line(name, *size);
+    for (name, size, modified) in &rows {
+        line(name, *size, *modified);
     }
     if rows.len() > 1 {
-        line(&paint.bold("total"), total.size());
+        line(&paint.bold("total"), total.size(), total.newest());
     }
 }
 
 fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     let steps = select(steps, &request.names)?;
     let paint = session.paint;
-    let home = session.home.as_path();
+    let home = session.guard.home();
     let before = free_text(home);
     let now = SystemTime::now();
 
-    ui::note(&paint.dim("measuring..."));
+    let spinner = Spinner::start(steps.iter().map(|step| step.name.clone()).collect(), paint);
     let mut plans: Vec<Plan> = thread::scope(|scope| {
+        let spinner = &spinner;
         let workers: Vec<_> = steps
             .iter()
-            .map(|step| scope.spawn(move || plan::plan(step, home, now)))
+            .map(|step| {
+                scope.spawn(move || {
+                    let plan = plan::plan(step, &session.guard, now, request.care);
+                    spinner.done(&step.name);
+                    plan
+                })
+            })
             .collect();
         workers
             .into_iter()
             .filter_map(|worker| worker.join().expect("a planning thread panicked"))
             .collect()
     });
+    spinner.finish();
 
     // Largest first, commands last since their effect is not known ahead
     plans.retain(|plan| plan.size().is_none_or(|size| size.allocated >= request.min));
@@ -474,7 +592,7 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
         (frees.is_none(), Reverse(frees))
     });
 
-    ui::say(&format!("\n{}", paint.rainbow("== reclaim ==")));
+    ui::say(&format!("\n{}", paint.title("Reclaiming")));
     if plans.is_empty() {
         ui::say("  nothing to clean");
     }
@@ -482,11 +600,13 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
         session.run(plan);
     }
 
-    if session.mode != Mode::DryRun
-        && request.trash == Trash::Empty
-        && session.agree(Consent::Default, "empty the Trash")
-    {
-        empty_trash(paint);
+    // Always a question: the Trash also holds what the user put there
+    if session.mode != Mode::DryRun && request.trash == Trash::Empty {
+        let items = fs::read_dir(home.join(".Trash")).map_or(0, Iterator::count);
+        let what = format!("empty the Trash for good, all {items} items in it");
+        if session.agree(Consent::AlwaysAsk, &what) {
+            empty_trash(paint);
+        }
     }
 
     ui::say("");
@@ -529,22 +649,33 @@ fn run() -> Result<()> {
         .filter(|home| home.is_absolute())
         .context("HOME is not set to an absolute path")?;
     let home = home.canonicalize().context("HOME does not exist")?;
+    // The root, a first-level folder or one user's folder: a HOME of / or /Users is a mistake
+    if home.components().count() < 3 {
+        bail!(
+            "HOME is {}, which is not a user's home folder",
+            home.display()
+        );
+    }
     let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let steps = config::load(&config::user_file(&home, xdg.as_deref()))?;
+    let config = config::load(&config::user_file(&home, xdg.as_deref()))?;
+    let here = env::current_dir()
+        .ok()
+        .and_then(|here| here.canonicalize().ok());
+    let guard = Guard::new(home, here).protecting(&config.protect);
 
     match request {
         Request::Help => {}
-        Request::List => list(&steps, paint),
-        Request::Du(depth, paths) => du(depth, &paths, &home, paint),
+        Request::List => list(&config.steps, &guard, paint),
+        Request::Du(depth, paths) => du(depth, &paths, guard.home(), paint),
         Request::Clean(request) => {
             let session = Session {
                 mode: request.mode,
                 tty: env::var_os("RECLAIM_TTY")
                     .map_or_else(|| PathBuf::from("/dev/tty"), PathBuf::from),
-                home,
+                guard,
                 paint,
             };
-            clean(&request, steps, &session)?;
+            clean(&request, config.steps, &session)?;
         }
     }
     Ok(())

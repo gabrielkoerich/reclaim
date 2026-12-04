@@ -1,6 +1,8 @@
 # The steps that ship with reclaim. Add your own, replace one by name, or list names under
 # `disable`, in ~/.config/reclaim/steps.toml.
 #
+# In that file, `protect = ["~/Vault"]` names folders nothing may touch, not even with --force.
+#
 # A step has one of:
 #   run        a shell command
 #   paths      globs moved to the Trash, ~ is the home folder
@@ -85,8 +87,8 @@ name = "docker"
 group = "containers"
 needs = "docker"
 check = "docker info"
-run = "docker system prune -f && docker builder prune -f"
-note = "stopped containers, dangling images and the build cache"
+run = "docker builder prune -f && docker image prune -f"
+note = "the build cache and dangling images, containers and volumes stay"
 
 # Git
 
@@ -101,6 +103,7 @@ worktrees = ["~/Projects", "~/projects", "~/Code", "~/code", "~/src", "~/dev", "
 [[step]]
 name = "claude-sessions"
 group = "agents"
+consent = "always-ask"
 paths = ["~/.claude/projects", "~/.claude/file-history", "~/.claude/shell-snapshots"]
 older_than_days = 30
 each = "file"
@@ -108,12 +111,14 @@ each = "file"
 [[step]]
 name = "claude-jobs"
 group = "agents"
+consent = "always-ask"
 paths = ["~/.claude/jobs/*"]
 older_than_days = 30
 
 [[step]]
 name = "grok-sessions"
 group = "agents"
+consent = "always-ask"
 paths = ["~/.grok/sessions"]
 older_than_days = 30
 each = "file"

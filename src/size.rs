@@ -9,9 +9,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{Condvar, Mutex},
     thread,
+    time::SystemTime,
 };
 #[cfg(target_os = "macos")]
 use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+
+use crate::secrets;
 
 /// Bytes in one block as `st_blocks` counts them.
 const BLOCK: u64 = 512;
@@ -121,6 +124,8 @@ pub(crate) struct Tally {
     allocated: u64,
     private: u64,
     families: HashMap<u64, Family>,
+    newest: Option<SystemTime>,
+    secret: Option<PathBuf>,
 }
 
 impl Tally {
@@ -140,6 +145,10 @@ impl Tally {
     fn add(&mut self, path: &Path, metadata: &fs::Metadata) {
         let allocated = metadata.blocks() * BLOCK;
         self.allocated += allocated;
+        self.newest = self.newest.max(metadata.modified().ok());
+        if self.secret.is_none() && metadata.is_file() && secrets::is_secret(path) {
+            self.secret = Some(path.to_path_buf());
+        }
         let cloned = if metadata.is_file() {
             cloned(path)
         } else {
@@ -164,6 +173,10 @@ impl Tally {
     pub(crate) fn merge(&mut self, other: Self) {
         self.allocated += other.allocated;
         self.private += other.private;
+        self.newest = self.newest.max(other.newest);
+        if self.secret.is_none() {
+            self.secret = other.secret;
+        }
         for (id, theirs) in other.families {
             match self.families.get_mut(&id) {
                 Some(ours) => {
@@ -176,6 +189,16 @@ impl Tally {
                 }
             }
         }
+    }
+
+    /// When anything in the tree was last modified.
+    pub(crate) fn newest(&self) -> Option<SystemTime> {
+        self.newest
+    }
+
+    /// One key or secret found in the tree, if it has any.
+    pub(crate) fn secret(&self) -> Option<&Path> {
+        self.secret.as_deref()
     }
 
     pub(crate) fn size(&self) -> Size {
@@ -357,6 +380,7 @@ fn cloned(_path: &Path) -> Option<Cloned> {
 mod tests {
     #[cfg(target_os = "macos")]
     use std::process::Command;
+    use std::time::Duration;
 
     use super::*;
 
@@ -397,6 +421,39 @@ mod tests {
         assert!(size.allocated < 4 * MEGABYTE, "got {size:?}");
         assert_eq!(size.frees, size.allocated, "nothing is cloned");
         assert_eq!(size.unique, size.allocated);
+    }
+
+    #[test]
+    fn newest_is_the_latest_change_anywhere_in_the_tree() {
+        let folder = tempfile::tempdir().unwrap();
+        let old = folder.path().join("deep/old");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"old").unwrap();
+        let future = SystemTime::now() + Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+
+        assert_eq!(Tally::of(folder.path()).newest(), Some(future));
+        assert_eq!(Tally::of(&folder.path().join("missing")).newest(), None);
+    }
+
+    #[test]
+    fn a_key_anywhere_in_the_tree_is_reported() {
+        let folder = tempfile::tempdir().unwrap();
+        let deep = folder.path().join("a/b");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("notes.txt"), "plain").unwrap();
+        assert_eq!(Tally::of(folder.path()).secret(), None);
+
+        fs::write(deep.join("id_ed25519"), "key").unwrap();
+        assert_eq!(
+            Tally::of(folder.path()).secret(),
+            Some(&*deep.join("id_ed25519"))
+        );
     }
 
     #[test]

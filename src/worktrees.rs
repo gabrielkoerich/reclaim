@@ -6,6 +6,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+use crate::secrets;
+
 /// How deep under a root a repository is looked for.
 const REPOSITORY_DEPTH: usize = 3;
 
@@ -18,7 +20,16 @@ pub(crate) enum Landed {
     Squashed,
 }
 
-/// A linked worktree with a clean tree, on a branch that has landed.
+/// What removing a landed worktree would lose. The caller decides whether it may still go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caution {
+    /// A changed or untracked file.
+    Changes,
+    /// An ignored key or secret, which git does not report.
+    Secrets,
+}
+
+/// A linked worktree on a branch that has landed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Worktree {
     /// The main checkout the worktree belongs to.
@@ -26,9 +37,10 @@ pub(crate) struct Worktree {
     pub(crate) path: PathBuf,
     pub(crate) branch: String,
     pub(crate) landed: Landed,
+    pub(crate) caution: Option<Caution>,
 }
 
-/// Every worktree that can go, in the repositories under `roots`.
+/// Every worktree on a landed branch, in the repositories under `roots`.
 pub(crate) fn landed(roots: &[PathBuf]) -> Vec<Worktree> {
     let mut found: Vec<Worktree> = Vec::new();
     for repository in roots.iter().flat_map(|root| repositories(root)) {
@@ -97,15 +109,17 @@ fn landed_in(repository: &Path) -> Vec<Worktree> {
             continue;
         };
         let path = PathBuf::from(path);
-        if flagged("locked") || flagged("prunable") || !is_clean(&path) {
+        if flagged("locked") || flagged("prunable") {
             continue;
         }
         if let Some(landed) = how_landed(repository, branch, &target) {
+            let caution = caution(&path);
             found.push(Worktree {
                 repository: repository.to_path_buf(),
                 path,
                 branch: branch.to_owned(),
                 landed,
+                caution,
             });
         }
     }
@@ -126,9 +140,43 @@ fn default_branch(repository: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What removing the worktree would lose, if anything. Asked again right before removal.
+pub(crate) fn caution(worktree: &Path) -> Option<Caution> {
+    if !is_clean(worktree) {
+        Some(Caution::Changes)
+    } else if has_ignored_secret(worktree) {
+        Some(Caution::Secrets)
+    } else {
+        None
+    }
+}
+
 /// No change to a tracked file and no untracked file. Ignored files, such as build output, pass.
 fn is_clean(worktree: &Path) -> bool {
     git(worktree, &["status", "--porcelain"]).is_some_and(|changes| changes.is_empty())
+}
+
+/// An ignored file that is a key by its name, or holds a token or a password. A folder that is
+/// ignored as a whole, such as build output, is not looked into.
+fn has_ignored_secret(worktree: &Path) -> bool {
+    let listed = git(
+        worktree,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    );
+    let Some(listed) = listed else {
+        return true;
+    };
+    listed
+        .lines()
+        .filter(|line| !line.ends_with('/'))
+        .map(|line| worktree.join(line))
+        .any(|file| secrets::is_secret(&file) || secrets::holds_secret(&file))
 }
 
 fn how_landed(repository: &Path, branch: &str, target: &str) -> Option<Landed> {
@@ -232,6 +280,7 @@ mod tests {
         let root = repository.parent().unwrap().parent().unwrap().to_path_buf();
         landed(&[root])
             .into_iter()
+            .filter(|worktree| worktree.caution.is_none())
             .map(|worktree| (worktree.branch, worktree.landed))
             .collect()
     }
@@ -284,6 +333,80 @@ mod tests {
     }
 
     #[test]
+    fn a_worktree_with_an_ignored_secret_is_kept() {
+        let (_root, repository) = repository();
+        commit(&repository, ".gitignore", ".env*\ntarget/\n*.pem\n");
+        let worktree = add_worktree(&repository, "feature");
+        commit(&worktree, "feature", "work");
+        run(&repository, &["merge", "--quiet", "feature"]);
+
+        fs::create_dir_all(worktree.join("target")).unwrap();
+        fs::write(worktree.join("target/build.o"), "object").unwrap();
+        fs::write(worktree.join(".env.example"), "KEY=").unwrap();
+        assert_eq!(
+            found(&repository).len(),
+            1,
+            "build output and an example file do not keep it"
+        );
+
+        fs::write(worktree.join(".env"), "KEY=secret").unwrap();
+        assert_eq!(found(&repository), [], "an ignored .env keeps it");
+        fs::remove_file(worktree.join(".env")).unwrap();
+        fs::write(worktree.join("server.pem"), "-----BEGIN PRIVATE KEY-----").unwrap();
+        assert_eq!(found(&repository), [], "an ignored key file keeps it");
+        fs::remove_file(worktree.join("server.pem")).unwrap();
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        fs::write(
+            worktree.join(".env.local.json"),
+            format!("{{\"t\": \"{token}\"}}"),
+        )
+        .unwrap();
+        assert_eq!(
+            found(&repository),
+            [],
+            "an ignored file with a token keeps it"
+        );
+    }
+
+    #[test]
+    fn changes_and_secrets_are_a_caution_and_locked_or_unmerged_never_show() {
+        let (root, repository) = repository();
+        commit(&repository, ".gitignore", ".env\n");
+        let dirty = add_worktree(&repository, "dirty");
+        commit(&dirty, "dirty", "work");
+        let secret = add_worktree(&repository, "secret");
+        commit(&secret, "secret", "work");
+        let locked = add_worktree(&repository, "locked");
+        commit(&locked, "locked", "work");
+        for branch in ["dirty", "secret", "locked"] {
+            run(
+                &repository,
+                &["merge", "--quiet", "--no-ff", "-m", "merge", branch],
+            );
+        }
+        let unmerged = add_worktree(&repository, "unmerged");
+        commit(&unmerged, "unmerged", "work");
+        fs::write(dirty.join("notes"), "not committed").unwrap();
+        fs::write(secret.join(".env"), "KEY=secret").unwrap();
+        run(&repository, &["worktree", "lock", locked.to_str().unwrap()]);
+
+        assert_eq!(found(&repository), [], "none is free of a caution");
+        let roots = [root.path().canonicalize().unwrap()];
+        let mut forced: Vec<(String, Option<Caution>)> = landed(&roots)
+            .into_iter()
+            .map(|worktree| (worktree.branch, worktree.caution))
+            .collect();
+        forced.sort_by(|(a, _), (b, _)| a.cmp(b));
+        assert_eq!(
+            forced,
+            [
+                ("dirty".to_owned(), Some(Caution::Changes)),
+                ("secret".to_owned(), Some(Caution::Secrets)),
+            ]
+        );
+    }
+
+    #[test]
     fn new_detached_and_locked_worktrees_are_kept() {
         let (_root, repository) = repository();
         add_worktree(&repository, "just-created");
@@ -301,6 +424,39 @@ mod tests {
         run(&repository, &["worktree", "lock", locked.to_str().unwrap()]);
 
         assert_eq!(found(&repository), []);
+    }
+
+    #[test]
+    fn a_git_cow_worktree_is_found_and_its_extra_checkout_kept() {
+        let (root, repository) = repository();
+        let worktree = repository.parent().unwrap().join("wt-feature");
+        // HOME moves git-cow's default root for worktrees into the test folder
+        let created = Command::new("git")
+            .arg("-C")
+            .arg(&repository)
+            .args(["cow", "add", "-b", "feature"])
+            .arg(&worktree)
+            .env("HOME", root.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !created {
+            println!("skipped: git-cow is not installed");
+            return;
+        }
+        commit(&worktree, "work", "work");
+        run(
+            &repository,
+            &["merge", "--quiet", "--no-ff", "-m", "merge", "feature"],
+        );
+
+        let listing = git(&repository, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(
+            listing.contains(".git-cow"),
+            "no extra checkout to keep: {listing}"
+        );
+        assert_eq!(found(&repository), [("feature".to_owned(), Landed::Merged)]);
     }
 
     #[test]
