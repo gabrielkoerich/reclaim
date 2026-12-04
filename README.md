@@ -18,7 +18,7 @@ Or with cargo. The crate is `reclaim-cli` and the command is `reclaim`:
 cargo install reclaim-cli
 ```
 
-macOS only for now. Homebrew builds it from source, which takes a minute or two.
+macOS only for now. Homebrew installs a prebuilt binary for Apple silicon or Intel, so it needs no Rust.
 
 ## Clean
 

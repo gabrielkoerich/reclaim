@@ -48,6 +48,7 @@ Asks before each step. Files go to the Trash.
       --days N    use N days as the age for every step that has one
       --empty-trash  empty the Trash at the end
       --list      list the steps and stop
+  -V, --version   print the version
   name            a step or a group, to run only those
 
 Steps come from the built-in list and from ~/.config/reclaim/steps.toml.
@@ -90,6 +91,7 @@ enum Depth {
 #[derive(Debug)]
 enum Request {
     Help,
+    Version,
     List,
     Du(Depth, Vec<PathBuf>),
     Clean(Clean),
@@ -123,6 +125,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Request::Help),
+            "-V" | "--version" => return Ok(Request::Version),
             "-n" | "--dry-run" => clean.mode = Mode::DryRun,
             "-y" | "--yes" => clean.mode = Mode::Yes,
             "--ask" => clean.mode = Mode::Ask,
@@ -648,9 +651,17 @@ fn run() -> Result<()> {
         Color::Off
     };
     let paint = Paint(color);
-    if matches!(request, Request::Help) {
-        ui::say(USAGE);
-        return Ok(());
+    // Neither needs a home folder, so both work as root and in a sandbox
+    match request {
+        Request::Help => {
+            ui::say(USAGE);
+            return Ok(());
+        }
+        Request::Version => {
+            ui::say(concat!("reclaim ", env!("CARGO_PKG_VERSION")));
+            return Ok(());
+        }
+        Request::List | Request::Du(..) | Request::Clean(_) => {}
     }
 
     // SAFETY: geteuid has no preconditions and cannot fail
@@ -678,7 +689,7 @@ fn run() -> Result<()> {
     let guard = Guard::new(home, here).protecting(&config.protect);
 
     match request {
-        Request::Help => {}
+        Request::Help | Request::Version => {}
         Request::List => list(&config.steps, &guard, paint),
         Request::Du(depth, paths) => du(depth, &paths, guard.home(), paint),
         Request::Clean(request) => {
