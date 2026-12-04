@@ -36,3 +36,103 @@ jobs:
       - run: cargo fmt -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # On main: next version from conventional commits (feat minor, breaking major, else patch), publish, tag, release, formula
+  release:
+    needs: [dylint, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Two pushes close together would both compute the same next version
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Next version
+        id: version
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          # Nothing is tagged without the token, a tag with no crate behind it stalls the next release
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::warning::CARGO_REGISTRY_TOKEN is not set, skipping the release"
+            exit 0
+          fi
+          LAST=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          SUBJECTS=$(git log ${LAST:+"$LAST"..HEAD} --pretty=format:%s)
+          if [ -z "$SUBJECTS" ] || ! echo "$SUBJECTS" | grep -qvE '^(chore|docs|ci)(\(.*\))?:'; then
+            echo "nothing to release since ${LAST:-the start}"
+            exit 0
+          fi
+          if [ -z "$LAST" ]; then
+            V=0.1.0
+          else
+            IFS=. read -r MA MI PA <<< "${LAST#v}"
+            if echo "$SUBJECTS" | grep -qE '^(BREAKING CHANGE:|breaking(\(.*\))?:)'; then V="$((MA + 1)).0.0"
+            elif echo "$SUBJECTS" | grep -qE '^feat(\(.*\))?:'; then V="$MA.$((MI + 1)).0"
+            else V="$MA.$MI.$((PA + 1))"; fi
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "releasing v$V"
+
+      # Publish first: a tag without a crate is worse than a crate without a tag, and a retry then tags it
+      - name: Publish to crates.io
+        if: steps.version.outputs.version
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
+          cargo publish --allow-dirty
+
+      - name: Tag and release
+        if: steps.version.outputs.version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes
+
+      # The formula builds from the crate, so it needs no macOS runner and works while this repository is private
+      - name: Update the Homebrew formula
+        if: steps.version.outputs.version
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          TAP_REPO="gabrielkoerich/homebrew-tap"
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not set, skipping the $TAP_REPO update"
+            exit 0
+          fi
+
+          # The download can trail the publish by some seconds
+          url="https://static.crates.io/crates/reclaim-cli/reclaim-cli-$VERSION.crate"
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            curl -fsSL -o crate.tar.gz "$url" && break
+            echo "crate not served yet, attempt $attempt"
+            sleep 15
+          done
+          tar -tzf crate.tar.gz >/dev/null || { echo "::error::could not download $url"; exit 1; }
+          sum=$(sha256sum crate.tar.gz | awk '{print $1}')
+
+          sed -e "s|URL_CRATE|$url|" -e "s|SHA_CRATE|$sum|" Formula/reclaim.rb > formula.rb
+          grep -q 'URL_\|SHA_' formula.rb && { echo "::error::a placeholder was left behind"; exit 1; }
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp formula.rb tap-repo/Formula/reclaim.rb
+          git -C tap-repo config user.name "github-actions[bot]"
+          git -C tap-repo config user.email "github-actions[bot]@users.noreply.github.com"
+          git -C tap-repo add Formula/reclaim.rb
+          if git -C tap-repo diff --cached --quiet; then
+            echo "Homebrew formula unchanged"
+            exit 0
+          fi
+          git -C tap-repo commit -m "chore: update reclaim formula for v$VERSION"
+          git -C tap-repo push origin main

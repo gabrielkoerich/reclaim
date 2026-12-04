@@ -7,10 +7,16 @@ Frees disk space on a developer Mac and shows how much each step really frees.
 ## Install
 
 ```sh
-cargo install --path .
+brew install gabrielkoerich/tap/reclaim
 ```
 
-macOS only for now.
+Or with cargo. The crate is `reclaim-cli` and the command is `reclaim`:
+
+```sh
+cargo install reclaim-cli
+```
+
+macOS only for now. Homebrew builds it from source, which takes a minute or two.
 
 ## Clean
 
