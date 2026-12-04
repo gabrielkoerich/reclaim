@@ -52,6 +52,8 @@ pub(crate) enum Work {
     Worktrees(Vec<(Worktree, Size)>),
     /// Everything the step matched was kept.
     Nothing,
+    /// The check of the step failed, and the step has this to say about it.
+    Skipped(String),
 }
 
 /// A step that applies to this machine, with what it would do.
@@ -66,7 +68,7 @@ impl Plan {
     /// What the step would free, or `None` for a command, whose effect is not known ahead.
     pub(crate) fn size(&self) -> Option<Size> {
         match &self.work {
-            Work::Command(_) | Work::Nothing => None,
+            Work::Command(_) | Work::Nothing | Work::Skipped(_) => None,
             Work::Trash(targets) => Some(targets.iter().map(|target| target.size).sum()),
             Work::Worktrees(worktrees) => Some(worktrees.iter().map(|(_, size)| *size).sum()),
         }
@@ -79,17 +81,18 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
     if let Some(program) = &step.needs {
         find_program(program)?;
     }
-    if let Some(check) = &step.check {
-        let passed = Command::new("sh")
-            .args(["-c", check])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !passed {
-            return None;
-        }
+    if !passes_check(step) {
+        // Said only when the step had something to take, an app that is not installed is no news
+        let had_work = match &step.action {
+            Action::Trash { patterns, .. } => !matches(patterns, home).is_empty(),
+            Action::Run(_) | Action::Worktrees { .. } => true,
+        };
+        let reason = step.skipped.clone().filter(|_| had_work)?;
+        return Some(Plan {
+            step: step.clone(),
+            work: Work::Skipped(reason),
+            kept: Vec::new(),
+        });
     }
 
     let (work, kept) = match &step.action {
@@ -115,6 +118,20 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
         work,
         kept,
     })
+}
+
+/// Whether the check of the step succeeds, or it has none. Asked again right before the step runs.
+pub(crate) fn passes_check(step: &Step) -> bool {
+    let Some(check) = &step.check else {
+        return true;
+    };
+    Command::new("sh")
+        .args(["-c", check])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Splits the targets into what may go and what stays, with the reason for each that stays.
@@ -321,6 +338,7 @@ mod tests {
             group: None,
             needs: None,
             check: None,
+            skipped: None,
             action: Action::Trash {
                 patterns: patterns.iter().map(|&pattern| pattern.to_owned()).collect(),
                 age,
@@ -610,5 +628,54 @@ mod tests {
         let planned = plan(&step, &guard(home.path()), now, Care::Careful).unwrap();
         assert_eq!(planned.work, Work::Command("true".to_owned()));
         assert_eq!(planned.size(), None);
+    }
+
+    #[test]
+    fn a_failed_check_is_reported_when_the_step_says_why_and_had_work() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let now = SystemTime::now();
+        write(&home.join("Library/Caches/app/blob"), 0, now);
+
+        let mut step = trash_step(&["~/Library/Caches/app"], None);
+        step.check = Some("exit 1".to_owned());
+        assert_eq!(
+            plan(&step, &guard(&home), now, Care::Careful),
+            None,
+            "silent without a message"
+        );
+
+        step.skipped = Some("the app is open".to_owned());
+        let planned = plan(&step, &guard(&home), now, Care::Careful).unwrap();
+        assert_eq!(planned.work, Work::Skipped("the app is open".to_owned()));
+        assert!(home.join("Library/Caches/app/blob").exists());
+
+        let mut absent = trash_step(&["~/Library/Caches/not-installed"], None);
+        absent.check = Some("exit 1".to_owned());
+        absent.skipped = Some("the app is open".to_owned());
+        assert_eq!(
+            plan(&absent, &guard(&home), now, Care::Careful),
+            None,
+            "an app with no cache is no news"
+        );
+    }
+
+    #[test]
+    fn the_app_check_passes_only_when_pgrep_finds_no_process() {
+        let mut step = trash_step(&[], None);
+        let check = |name: &str| format!("pgrep -xq '{name}'; [ $? -eq 1 ]");
+
+        step.check = Some(check("no-such-process-reclaim-test"));
+        assert!(passes_check(&step), "nothing by that name runs");
+
+        // The shell that runs the check is itself a process named sh
+        step.check = Some(check("sh"));
+        assert!(
+            !passes_check(&step),
+            "a running process must fail the check"
+        );
+
+        step.check = Some("no-such-pgrep-reclaim-test -xq x; [ $? -eq 1 ]".to_owned());
+        assert!(!passes_check(&step), "a missing pgrep must not pass");
     }
 }

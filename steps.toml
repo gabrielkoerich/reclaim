@@ -11,7 +11,8 @@
 #              a branch that is merged or squashed into the default branch go to the Trash,
 #              unless they have changes, are locked or are detached. The branch stays.
 #   needs            a program that must be on PATH
-#   check            a shell command that must succeed
+#   check            a shell command that must succeed, asked again right before the step runs
+#   skipped          what to say when the check fails, without it the step is dropped silently
 #   older_than_days  with paths, only what was last modified before that
 #   each             "entry" (default) tests each match, "file" tests the files under it
 #   has              with paths, a file each match must hold, such as CACHEDIR.TAG
@@ -84,7 +85,8 @@ paths = ["~/.cache/opencode"]
 [[step]]
 name = "library-caches"
 group = "library"
-note = "downloads of developer tools, each tool fetches them again"
+consent = "always-ask"
+note ="downloads of developer tools, each tool fetches them again"
 paths = [
     "~/Library/Caches/colima",
     "~/Library/Caches/org.swift.swiftpm",
@@ -98,24 +100,32 @@ paths = [
     "~/Library/Caches/ort.pyke.io",
 ]
 
-# An app rewrites its cache while it runs, so these apply only while the app is closed
+# An app rewrites its cache while it runs, so these apply only while the app is closed.
+# pgrep exits with 1 when no process has that name. Only that passes: with pgrep missing or
+# failing, the app counts as open and its cache stays.
 
 [[step]]
 name = "brave-cache"
 group = "library"
-check = "! pgrep -xq 'Brave Browser'"
+consent = "always-ask"
+check = "pgrep -xq 'Brave Browser'; [ $? -eq 1 ]"
+skipped = "Brave is open"
 paths = ["~/Library/Caches/BraveSoftware", "~/Library/Caches/com.brave.Browser"]
 
 [[step]]
 name = "chrome-cache"
 group = "library"
-check = "! pgrep -xq 'Google Chrome'"
+consent = "always-ask"
+check = "pgrep -xq 'Google Chrome'; [ $? -eq 1 ]"
+skipped = "Chrome is open"
 paths = ["~/Library/Caches/Google/Chrome"]
 
 [[step]]
 name = "telegram-cache"
 group = "library"
-check = "! pgrep -xq Telegram"
+consent = "always-ask"
+check = "pgrep -xq Telegram; [ $? -eq 1 ]"
+skipped = "Telegram is open"
 paths = ["~/Library/Caches/ru.keepcoder.Telegram"]
 note = "media Telegram downloads again when you open a chat"
 

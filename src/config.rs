@@ -22,6 +22,8 @@ pub(crate) struct Step {
     pub(crate) needs: Option<String>,
     /// A shell command that must succeed for the step to apply.
     pub(crate) check: Option<String>,
+    /// What to say when the check fails. Without it a failed check drops the step silently.
+    pub(crate) skipped: Option<String>,
     pub(crate) action: Action,
     pub(crate) consent: Consent,
     /// A line shown with the step, for what the size cannot say.
@@ -100,6 +102,7 @@ struct RawStep {
     group: Option<String>,
     needs: Option<String>,
     check: Option<String>,
+    skipped: Option<String>,
     run: Option<String>,
     #[serde(default)]
     paths: Vec<String>,
@@ -121,6 +124,9 @@ impl TryFrom<RawStep> for Step {
         let has_age = raw.older_than_days.is_some();
         if raw.has.is_some() && raw.paths.is_empty() {
             bail!("step {}: has needs paths", raw.name);
+        }
+        if raw.skipped.is_some() && raw.check.is_none() {
+            bail!("step {}: skipped needs check", raw.name);
         }
         let action = match (raw.run, raw.paths.is_empty(), raw.worktrees.is_empty()) {
             (Some(command), true, true) if !has_age => Action::Run(command),
@@ -149,6 +155,7 @@ impl TryFrom<RawStep> for Step {
             group: raw.group,
             needs: raw.needs,
             check: raw.check,
+            skipped: raw.skipped,
             action,
             consent: raw.consent,
             note: raw.note,

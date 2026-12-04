@@ -316,20 +316,51 @@ impl Session {
         }
     }
 
+    fn skipped(&self, step: &Step, why: &str) {
+        let skipped = self.paint.dim("skipped");
+        ui::say(&format!(
+            "  {skipped} {}: {}",
+            self.paint.bold(&step.name),
+            self.paint.dim(why)
+        ));
+    }
+
+    /// The answer to the question, then the check of the step once more: an app can be opened
+    /// between the plan and the answer.
+    fn go(&self, step: &Step, what: &str) -> bool {
+        if !self.agree(step.consent, what) {
+            return false;
+        }
+        if plan::passes_check(step) {
+            return true;
+        }
+        let why = step
+            .skipped
+            .as_deref()
+            .unwrap_or("its check no longer passes");
+        self.skipped(step, why);
+        false
+    }
+
     fn run(&self, plan: &Plan) {
         let step = &plan.step;
         self.describe_kept(step, &plan.kept);
-        if plan.work == Work::Nothing {
-            return;
+        match &plan.work {
+            Work::Nothing => return,
+            Work::Skipped(why) => {
+                self.skipped(step, why);
+                return;
+            }
+            Work::Command(_) | Work::Trash(_) | Work::Worktrees(_) => {}
         }
         if let Some(note) = &step.note {
             ui::say(&format!("  {}", self.paint.dim(note)));
         }
         match &plan.work {
-            Work::Nothing => {}
+            Work::Nothing | Work::Skipped(_) => {}
             Work::Command(command) => {
                 let what = format!("run {}: {command}", self.paint.bold(&step.name));
-                if self.agree(step.consent, &what) {
+                if self.go(step, &what) {
                     run_command(command, self.paint);
                 }
             }
@@ -351,7 +382,7 @@ impl Session {
                     self.paint.size(total),
                     self.paint.bold(&step.name)
                 );
-                if self.agree(step.consent, &what) {
+                if self.go(step, &what) {
                     let paths: Vec<&Path> = targets.iter().map(|target| &*target.path).collect();
                     self.trash(&step.name, &paths, Kind::Files);
                 }
@@ -384,7 +415,7 @@ impl Session {
                     self.paint.size(total),
                     self.paint.bold(&step.name)
                 );
-                if self.agree(step.consent, &what) {
+                if self.go(step, &what) {
                     // Asked again, the answer can come long after the plan. What the plan showed
                     // may go, anything new to lose keeps the worktree
                     let mut ready: Vec<&Path> = Vec::new();
@@ -684,6 +715,7 @@ mod tests {
             group: group.map(str::to_owned),
             needs: None,
             check: None,
+            skipped: None,
             action: Action::Run("true".to_owned()),
             consent,
             note: None,
