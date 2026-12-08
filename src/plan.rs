@@ -668,12 +668,13 @@ mod tests {
         step.check = Some(check("no-such-process-reclaim-test"));
         assert!(passes_check(&step), "nothing by that name runs");
 
-        // The shell that runs the check is itself a process named sh
-        step.check = Some(check("sh"));
-        assert!(
-            !passes_check(&step),
-            "a running process must fail the check"
-        );
+        // pgrep leaves its own ancestors out, so the test starts a process of its own to find
+        let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+        step.check = Some(check("sleep"));
+        let passed = passes_check(&step);
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert!(!passed, "a running process must fail the check");
 
         step.check = Some("no-such-pgrep-reclaim-test -x x; [ $? -eq 1 ]".to_owned());
         assert!(!passes_check(&step), "a missing pgrep must not pass");
