@@ -134,6 +134,35 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
     })
 }
 
+/// How the step would reach `path`, or `None` when it would not. A command and a worktree
+/// step cannot say ahead what they touch, so they never claim a path.
+pub(crate) fn claims(step: &Step, path: &Path, home: &Path) -> Option<String> {
+    match &step.action {
+        Action::Run(_) | Action::Worktrees { .. } | Action::Toolchains { .. } => None,
+        Action::Trash { patterns, age, .. } => {
+            let matched = matches(patterns, home)
+                .into_iter()
+                .find(|matched| path.starts_with(matched))?;
+            let whole = if matched == path {
+                ""
+            } else {
+                "a folder that holds it, "
+            };
+            let aged = age.map_or_else(String::new, |age| {
+                format!(" once it is {} days old", age.days)
+            });
+            Some(format!("{whole}matched by its paths{aged}"))
+        }
+        Action::Cargo { roots, days } => {
+            let roots = resolve(roots, home);
+            path.ancestors()
+                .find(|folder| cargo::is_target(folder))
+                .filter(|target| roots.iter().any(|root| target.starts_with(root)))
+                .map(|_| format!("cargo build output, what no build of the last {days} days used"))
+        }
+    }
+}
+
 /// Whether the check of the step succeeds, or it has none. Asked again right before the step runs.
 pub(crate) fn passes_check(step: &Step) -> bool {
     let Some(check) = &step.check else {
@@ -639,6 +668,30 @@ mod tests {
             ],
             "a folder cargo tagged under another name stays when its layout is not known"
         );
+    }
+
+    #[test]
+    fn a_step_claims_what_its_paths_match_and_what_is_inside() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let now = SystemTime::now();
+        write(&home.join(".cache/tool/deep/blob"), 0, now);
+        write(&home.join(".cache/other/blob"), 0, now);
+        let age = Age {
+            days: 30,
+            each: Each::Entry,
+        };
+        let step = trash_step(&["~/.cache/tool"], Some(age));
+
+        assert_eq!(
+            claims(&step, &home.join(".cache/tool"), &home).as_deref(),
+            Some("matched by its paths once it is 30 days old")
+        );
+        assert_eq!(
+            claims(&step, &home.join(".cache/tool/deep/blob"), &home).as_deref(),
+            Some("a folder that holds it, matched by its paths once it is 30 days old")
+        );
+        assert_eq!(claims(&step, &home.join(".cache/other"), &home), None);
     }
 
     #[test]

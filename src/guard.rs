@@ -51,15 +51,29 @@ impl Guard {
         }
     }
 
-    /// Adds the user's protected folders, written as `~/Vault` or as a full path.
+    /// Adds the user's protected folders, written as `~/Vault`, as a full path, or as a glob
+    /// such as `~/work/*/data`. A glob protects the folders it matches when reclaim starts.
     pub(crate) fn protecting(mut self, folders: &[String]) -> Self {
         for folder in folders {
+            // A folder protects all that is in it, so a trailing /** says nothing more
+            let folder = folder.strip_suffix("/**").unwrap_or(folder);
             let folder = match folder.strip_prefix("~/") {
                 Some(rest) => self.home.join(rest),
                 None => PathBuf::from(folder),
             };
-            // Resolved when it exists, so a path reached through a symlink still matches
-            self.protected.push(folder.canonicalize().unwrap_or(folder));
+            let is_glob = folder
+                .to_str()
+                .is_some_and(|text| text.contains(['*', '?', '[']));
+            let matched: Vec<PathBuf> = match folder.to_str() {
+                Some(pattern) if is_glob => glob::glob(pattern)
+                    .map(|paths| paths.flatten().collect())
+                    .unwrap_or_default(),
+                _ => vec![folder],
+            };
+            for folder in matched {
+                // Resolved when it exists, so a path reached through a symlink still matches
+                self.protected.push(folder.canonicalize().unwrap_or(folder));
+            }
         }
         self
     }
@@ -247,6 +261,35 @@ mod tests {
             );
             assert_eq!(guard.refusal(&home.join("work/other"), kind), None);
         }
+    }
+
+    #[test]
+    fn a_glob_protects_every_folder_it_matches() {
+        let (_disk, guard) = home();
+        let home = guard.home().to_path_buf();
+        for folder in [
+            "work/a/data/raw",
+            "work/b/data",
+            "work/b/cache",
+            "vision/sets/one",
+        ] {
+            fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let protect = ["~/work/*/data".to_owned(), "~/vision/**".to_owned()];
+        let guard = guard.protecting(&protect);
+        let why = Some("it is protected in your steps file");
+
+        assert_eq!(
+            guard.refusal(&home.join("work/a/data/raw"), Kind::Files),
+            why
+        );
+        assert_eq!(guard.refusal(&home.join("work/b/data"), Kind::Files), why);
+        assert_eq!(guard.refusal(&home.join("work/b"), Kind::Files), why);
+        assert_eq!(guard.refusal(&home.join("work/b/cache"), Kind::Files), None);
+        assert_eq!(
+            guard.refusal(&home.join("vision/sets/one"), Kind::Files),
+            why
+        );
     }
 
     #[test]

@@ -36,6 +36,7 @@ use crate::{
 const USAGE: &str = "\
 usage: reclaim [-n | --yes] [--force] [--min SIZE] [--days N] [--empty-trash] [name ...]
        reclaim du [-s] [-a] [path ...]
+       reclaim why path
        reclaim --list
 
 Asks before each step. Files go to the Trash.
@@ -59,7 +60,9 @@ reclaim du lists what is in a folder, largest first, with three sizes:
   frees  what removing the entry gives back
   modified  the last day anything in the entry changed
   -s     one line per path, not one per entry in it
-  -a     list every entry, not one line for all that are under 1M";
+  -a     list every entry, not one line for all that are under 1M
+
+reclaim why says whether a path may go to the Trash, and which steps would take it.";
 
 /// How many targets of one step are listed before the rest share a line.
 const LISTED_TARGETS: usize = 8;
@@ -101,6 +104,7 @@ enum Request {
     Version,
     List,
     Du(Depth, Rows, Vec<PathBuf>),
+    Why(PathBuf),
     Clean(Clean),
 }
 
@@ -128,6 +132,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
     let mut args = args.into_iter().peekable();
     if args.next_if(|arg| arg == "du").is_some() {
         return parse_du(args);
+    }
+    if args.next_if(|arg| arg == "why").is_some() {
+        let path = args.next().context("why needs a path")?;
+        return Ok(Request::Why(PathBuf::from(path)));
     }
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -611,6 +619,35 @@ fn du(depth: Depth, shown: Rows, paths: &[PathBuf], home: &Path, paint: Paint) {
     say_held(home, paint);
 }
 
+/// Says what the guard and each step make of one path.
+fn why(path: &Path, steps: &[Step], guard: &Guard, paint: Paint) {
+    // Made absolute without resolving it: a symlink is judged as the link it is
+    let path = match env::current_dir() {
+        Ok(here) if path.is_relative() => here.join(path),
+        _ => path.to_path_buf(),
+    };
+    if fs::symlink_metadata(&path).is_err() {
+        ui::say(&format!("{}: no such file or folder", path.display()));
+        return;
+    }
+    let size = paint.size(size::measure(&path));
+    ui::say(&format!("{size}  {}", ui::short(&path, guard.home())));
+    match guard.refusal(&path, Kind::Files) {
+        Some(reason) => ui::say(&format!("  {} {reason}", paint.red("stays:"))),
+        None => ui::say(&format!("  {} no rule protects it", paint.green("may go:"))),
+    }
+    let mut claimed = false;
+    for step in steps {
+        if let Some(how) = plan::claims(step, &path, guard.home()) {
+            claimed = true;
+            ui::say(&format!("  {} {how}", paint.bold(&step.name)));
+        }
+    }
+    if !claimed {
+        ui::say(&paint.dim("  no step with paths or cargo_targets reaches it"));
+    }
+}
+
 fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     let mut steps = select(steps, &request.names)?;
     if let Some(days) = request.days {
@@ -710,7 +747,7 @@ fn run() -> Result<()> {
             ui::say(concat!("reclaim ", env!("CARGO_PKG_VERSION")));
             return Ok(());
         }
-        Request::List | Request::Du(..) | Request::Clean(_) => {}
+        Request::List | Request::Du(..) | Request::Why(_) | Request::Clean(_) => {}
     }
 
     // SAFETY: geteuid has no preconditions and cannot fail
@@ -741,6 +778,7 @@ fn run() -> Result<()> {
         Request::Help | Request::Version => {}
         Request::List => list(&config.steps, &guard, paint),
         Request::Du(depth, rows, paths) => du(depth, rows, &paths, guard.home(), paint),
+        Request::Why(path) => why(&path, &config.steps, &guard, paint),
         Request::Clean(request) => {
             let session = Session {
                 mode: request.mode,
@@ -814,6 +852,20 @@ mod tests {
         assert!(parse_args(args("--bogus")).is_err());
         assert!(parse_args(args("--min")).is_err());
         assert!(parse_args(args("--min big")).is_err());
+    }
+
+    #[test]
+    fn du_and_why_take_their_own_arguments() {
+        let Request::Du(depth, rows, paths) = parse_args(args("du -s -a x y")).unwrap() else {
+            panic!("expected a du request");
+        };
+        assert_eq!((depth, rows), (Depth::Summary, Rows::All));
+        assert_eq!(paths, [PathBuf::from("x"), PathBuf::from("y")]);
+        let Request::Why(path) = parse_args(args("why x")).unwrap() else {
+            panic!("expected a why request");
+        };
+        assert_eq!(path, PathBuf::from("x"));
+        assert!(parse_args(args("why")).is_err(), "why needs a path");
     }
 
     #[test]
