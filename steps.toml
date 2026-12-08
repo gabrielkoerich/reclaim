@@ -62,6 +62,12 @@ group = "caches"
 needs = "pip3"
 run = "pip3 cache purge"
 
+[[step]]
+name = "pnpm"
+group = "caches"
+needs = "pnpm"
+run = "pnpm store prune"
+
 # Downloads that tools fetch again when they need them
 
 [[step]]
@@ -143,6 +149,35 @@ needs = "xcrun"
 check = "xcrun simctl list devices unavailable | grep -q '('"
 run = "xcrun simctl delete unavailable"
 
+[[step]]
+name = "xcode-derived-data"
+group = "xcode"
+check = "pgrep -x Xcode; [ $? -eq 1 ]"
+skipped = "Xcode is open"
+paths = ["~/Library/Developer/Xcode/DerivedData/*"]
+older_than_days = 14
+note = "build output and indexes of projects Xcode has not built lately"
+
+[[step]]
+name = "xcode-device-support"
+group = "xcode"
+paths = [
+    "~/Library/Developer/Xcode/iOS DeviceSupport/*",
+    "~/Library/Developer/Xcode/watchOS DeviceSupport/*",
+    "~/Library/Developer/Xcode/tvOS DeviceSupport/*",
+]
+older_than_days = 60
+note = "debug symbols of device OS versions, Xcode copies them again when the device connects"
+
+# No group, so that naming xcode does not erase the simulators
+
+[[step]]
+name = "simulator-data"
+needs = "xcrun"
+consent = "opt-in"
+run = "xcrun simctl shutdown all && xcrun simctl erase all"
+note = "the apps and data in every simulator, the devices stay"
+
 # Containers
 
 [[step]]
@@ -183,6 +218,19 @@ rust_toolchains = [
     "~/repos", "~/git", "~/.worktrees",
 ]
 
+# Models
+#
+# The hub cache has no record of when a model was last loaded, so the age is the day its files
+# were downloaded. That is why the step runs only when named.
+
+[[step]]
+name = "hf-cache"
+group = "models"
+consent = "opt-in"
+paths = ["~/.cache/huggingface/hub/models--*", "~/.cache/huggingface/hub/datasets--*"]
+older_than_days = 30
+note = "models and datasets downloaded over a month ago, each downloads again when loaded"
+
 # Git
 
 [[step]]
@@ -207,6 +255,16 @@ group = "agents"
 consent = "always-ask"
 paths = ["~/.claude/jobs/*"]
 older_than_days = 30
+
+# The scratch folder of a background job. The job itself stays for claude-jobs.
+
+[[step]]
+name = "claude-job-tmp"
+group = "agents"
+consent = "always-ask"
+paths = ["~/.claude/jobs/*/tmp"]
+older_than_days = 3
+note = "scratch files of background jobs that have been quiet for three days"
 
 [[step]]
 name = "codex-sessions"
