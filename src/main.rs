@@ -1,6 +1,7 @@
 //! Finds and frees disk space on a developer machine.
 
 mod bin;
+mod cargo;
 mod config;
 mod guard;
 mod plan;
@@ -290,8 +291,14 @@ impl Session {
             .take(LISTED_TARGETS)
             .collect();
         for target in &listed {
+            let parts = match target.parts.len() {
+                0 => String::new(),
+                count => self
+                    .paint
+                    .dim(&format!(" ({count} items no recent build used)")),
+            };
             ui::say(&format!(
-                "      {}  {}",
+                "      {}  {}{parts}",
                 self.paint.size(target.size),
                 ui::short(&target.path, self.guard.home())
             ));
@@ -345,6 +352,46 @@ impl Session {
         false
     }
 
+    /// Lists the targets, asks, and moves them to the Trash.
+    fn run_trash(&self, step: &Step, targets: &[Target]) {
+        self.describe_targets(targets);
+        // Only a forced plan has these, and the user must see what the force takes
+        for target in targets.iter().filter(|target| target.secret.is_some()) {
+            let place = ui::short(&target.path, self.guard.home());
+            let warning = self.paint.red("holds a key or secret");
+            ui::say(&format!("      {place} {warning}"));
+        }
+        let total = targets.iter().map(|target| target.size).sum();
+        let place = match targets {
+            [only] if only.parts.is_empty() => ui::short(&only.path, self.guard.home()),
+            [only] => format!(
+                "{} items no recent build used in {}",
+                only.parts.len(),
+                ui::short(&only.path, self.guard.home())
+            ),
+            many => format!("{} items", many.len()),
+        };
+        let what = format!(
+            "trash {} {}: {place}",
+            self.paint.size(total),
+            self.paint.bold(&step.name)
+        );
+        if self.go(step, &what) {
+            let mut paths: Vec<&Path> = Vec::new();
+            for target in targets {
+                if target.parts.is_empty() {
+                    paths.push(&target.path);
+                } else if cargo::is_building(&target.path) {
+                    // A build that started after the plan may use what the plan took
+                    self.kept(&target.path, "a build is running in it");
+                } else {
+                    paths.extend(target.parts.iter().map(|part| &**part));
+                }
+            }
+            self.trash(&step.name, &paths, Kind::Files);
+        }
+    }
+
     fn run(&self, plan: &Plan) {
         let step = &plan.step;
         self.describe_kept(step, &plan.kept);
@@ -367,29 +414,7 @@ impl Session {
                     run_command(command, self.paint);
                 }
             }
-            Work::Trash(targets) => {
-                self.describe_targets(targets);
-                // Only a forced plan has these, and the user must see what the force takes
-                for target in targets.iter().filter(|target| target.secret.is_some()) {
-                    let place = ui::short(&target.path, self.guard.home());
-                    let warning = self.paint.red("holds a key or secret");
-                    ui::say(&format!("      {place} {warning}"));
-                }
-                let total = targets.iter().map(|target| target.size).sum();
-                let place = match targets.as_slice() {
-                    [only] => ui::short(&only.path, self.guard.home()),
-                    many => format!("{} items", many.len()),
-                };
-                let what = format!(
-                    "trash {} {}: {place}",
-                    self.paint.size(total),
-                    self.paint.bold(&step.name)
-                );
-                if self.go(step, &what) {
-                    let paths: Vec<&Path> = targets.iter().map(|target| &*target.path).collect();
-                    self.trash(&step.name, &paths, Kind::Files);
-                }
-            }
+            Work::Trash(targets) => self.run_trash(step, targets),
             Work::Worktrees(worktrees) => {
                 for (worktree, size) in worktrees {
                     let landed = match worktree.landed {
@@ -572,8 +597,10 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     let mut steps = select(steps, &request.names)?;
     if let Some(days) = request.days {
         for step in &mut steps {
-            if let Action::Trash { age: Some(age), .. } = &mut step.action {
-                age.days = days;
+            match &mut step.action {
+                Action::Trash { age: Some(age), .. } => age.days = days,
+                Action::Cargo { days: age, .. } => *age = days,
+                Action::Trash { age: None, .. } | Action::Run(_) | Action::Worktrees { .. } => {}
             }
         }
     }

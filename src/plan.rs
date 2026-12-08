@@ -12,6 +12,7 @@ use std::{
 use glob::MatchOptions;
 
 use crate::{
+    cargo::{self, Sweep},
     config::{Action, Age, Each, Step},
     guard::{Guard, Kind},
     size::{self, Size, Tally},
@@ -34,6 +35,8 @@ pub(crate) struct Target {
     pub(crate) size: Size,
     /// A key or secret in it. Such a target is planned only with [`Care::Force`].
     pub(crate) secret: Option<PathBuf>,
+    /// What goes when only some of what is in `path` does. Empty when all of `path` goes.
+    pub(crate) parts: Vec<PathBuf>,
 }
 
 /// Something a step matched and left alone, with the reason.
@@ -85,7 +88,7 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
         // Said only when the step had something to take, an app that is not installed is no news
         let had_work = match &step.action {
             Action::Trash { patterns, .. } => !matches(patterns, home).is_empty(),
-            Action::Run(_) | Action::Worktrees { .. } => true,
+            Action::Run(_) | Action::Worktrees { .. } | Action::Cargo { .. } => true,
         };
         let reason = step.skipped.clone().filter(|_| had_work)?;
         return Some(Plan {
@@ -109,6 +112,7 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
             plan_trash(trash_targets(found, *age, now), guard, care)
         }
         Action::Worktrees { roots } => plan_worktrees(roots, guard, care),
+        Action::Cargo { roots, days } => plan_cargo(roots, *days, now, guard, care),
     };
     if work == Work::Nothing && kept.is_empty() {
         return None;
@@ -173,14 +177,7 @@ fn plan_trash(mut targets: Vec<Target>, guard: &Guard, care: Care) -> (Work, Vec
 
 /// The landed worktrees under the roots that may go, and the ones that stay with the reason.
 fn plan_worktrees(roots: &[String], guard: &Guard, care: Care) -> (Work, Vec<Kept>) {
-    // Resolved, since ~/Projects and ~/projects are one folder on a case-insensitive volume
-    let mut roots: Vec<PathBuf> = roots
-        .iter()
-        .filter_map(|root| expand(root, guard.home()).canonicalize().ok())
-        .collect();
-    roots.sort();
-    roots.dedup();
-
+    let roots = resolve(roots, guard.home());
     let mut kept: Vec<Kept> = Vec::new();
     let mut found: Vec<(Worktree, Size)> = Vec::new();
     for worktree in worktrees::landed(&roots) {
@@ -218,16 +215,84 @@ fn plan_worktrees(roots: &[String], guard: &Guard, care: Care) -> (Work, Vec<Kep
     (work, kept)
 }
 
+/// What no build since the cutoff used in each target folder under the roots. A folder with no
+/// layout cargo is known to write goes whole, and only when nothing in it changed since then.
+fn plan_cargo(
+    roots: &[String],
+    days: u64,
+    now: SystemTime,
+    guard: &Guard,
+    care: Care,
+) -> (Work, Vec<Kept>) {
+    let cutoff = cutoff(days, now);
+    let mut building: Vec<Kept> = Vec::new();
+    let mut targets: Vec<Target> = Vec::new();
+    for folder in cargo::targets(&resolve(roots, guard.home())) {
+        let parts = match cargo::sweep(&folder, cutoff) {
+            Sweep::Building => {
+                building.push(Kept {
+                    path: folder,
+                    why: "a build is running in it".to_owned(),
+                });
+                continue;
+            }
+            Sweep::Parts(parts) if parts.is_empty() => continue,
+            Sweep::Parts(parts) => parts,
+            Sweep::Whole => Vec::new(),
+            Sweep::Unknown => {
+                let is_old = Tally::of(&folder)
+                    .newest()
+                    .is_some_and(|newest| newest < cutoff);
+                if !is_old {
+                    continue;
+                }
+                Vec::new()
+            }
+        };
+        let mut tally = Tally::default();
+        if parts.is_empty() {
+            tally.merge(Tally::of(&folder));
+        }
+        for part in &parts {
+            tally.merge(Tally::of(part));
+        }
+        targets.push(Target {
+            size: tally.size(),
+            secret: tally.secret().map(Path::to_path_buf),
+            path: folder,
+            parts,
+        });
+    }
+    let (work, mut kept) = plan_trash(targets, guard, care);
+    kept.append(&mut building);
+    (work, kept)
+}
+
+/// The roots as real folders, each once: ~/Projects and ~/projects are one folder on a
+/// case-insensitive volume.
+fn resolve(roots: &[String], home: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|root| expand(root, home).canonicalize().ok())
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn cutoff(days: u64, now: SystemTime) -> SystemTime {
+    now.checked_sub(Duration::from_secs(days * SECONDS_PER_DAY))
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
 /// The matches as targets with their sizes, cut down by the age when the step has one.
 fn trash_targets(found: Vec<PathBuf>, age: Option<Age>, now: SystemTime) -> Vec<Target> {
-    let cutoff = age.map(|age| {
-        now.checked_sub(Duration::from_secs(age.days * SECONDS_PER_DAY))
-            .unwrap_or(SystemTime::UNIX_EPOCH)
-    });
+    let cutoff = age.map(|age| cutoff(age.days, now));
     let target = |path: PathBuf, tally: &Tally| Target {
         size: tally.size(),
         secret: tally.secret().map(Path::to_path_buf),
         path,
+        parts: Vec::new(),
     };
     let mut targets: Vec<Target> = Vec::new();
     for path in found {

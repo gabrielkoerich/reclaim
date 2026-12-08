@@ -385,7 +385,7 @@ fn cloned(_path: &Path) -> Option<Cloned> {
 
 /// An evicted iCloud folder holds no blocks, and listing it blocks until macOS downloads it.
 #[cfg(target_os = "macos")]
-fn is_dataless(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_dataless(metadata: &fs::Metadata) -> bool {
     /// Missing from the libc crate, from `sys/stat.h`.
     const SF_DATALESS: u32 = 0x4000_0000;
 
@@ -393,7 +393,7 @@ fn is_dataless(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn is_dataless(_metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_dataless(_metadata: &fs::Metadata) -> bool {
     false
 }
 
