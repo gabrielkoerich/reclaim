@@ -9,16 +9,13 @@ mod rustup;
 mod secrets;
 mod size;
 mod ui;
+mod volume;
 mod worktrees;
 
 use std::{
     cmp::Reverse,
-    env,
-    ffi::CString,
-    fs,
+    env, fs,
     io::{self, IsTerminal},
-    mem::MaybeUninit,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
     thread,
@@ -38,7 +35,7 @@ use crate::{
 
 const USAGE: &str = "\
 usage: reclaim [-n | --yes] [--force] [--min SIZE] [--days N] [--empty-trash] [name ...]
-       reclaim du [-s] [path ...]
+       reclaim du [-s] [-a] [path ...]
        reclaim --list
 
 Asks before each step. Files go to the Trash.
@@ -61,7 +58,8 @@ reclaim du lists what is in a folder, largest first, with three sizes:
   real   the same with blocks shared inside the entry counted once
   frees  what removing the entry gives back
   modified  the last day anything in the entry changed
-  -s     one line per path, not one per entry in it";
+  -s     one line per path, not one per entry in it
+  -a     list every entry, not one line for all that are under 1M";
 
 /// How many targets of one step are listed before the rest share a line.
 const LISTED_TARGETS: usize = 8;
@@ -90,12 +88,19 @@ enum Depth {
     Summary,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    /// Entries under a megabyte share one line.
+    Large,
+    All,
+}
+
 #[derive(Debug)]
 enum Request {
     Help,
     Version,
     List,
-    Du(Depth, Vec<PathBuf>),
+    Du(Depth, Rows, Vec<PathBuf>),
     Clean(Clean),
 }
 
@@ -159,11 +164,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
 
 fn parse_du(args: impl Iterator<Item = String>) -> Result<Request> {
     let mut depth = Depth::Entries;
+    let mut rows = Rows::Large;
     let mut paths: Vec<PathBuf> = Vec::new();
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Request::Help),
             "-s" => depth = Depth::Summary,
+            "-a" => rows = Rows::All,
             option if option.starts_with('-') => bail!("unknown option {option}"),
             _ => paths.push(PathBuf::from(arg)),
         }
@@ -171,7 +178,7 @@ fn parse_du(args: impl Iterator<Item = String>) -> Result<Request> {
     if paths.is_empty() {
         paths.push(PathBuf::from("."));
     }
-    Ok(Request::Du(depth, paths))
+    Ok(Request::Du(depth, rows, paths))
 }
 
 /// The steps to run: the named ones, or every step that is not opt-in.
@@ -202,29 +209,24 @@ fn select(steps: Vec<Step>, names: &[String]) -> Result<Vec<Step>> {
         .collect())
 }
 
-/// Bytes free for the user on the volume that holds `path`.
-#[cfg_attr(
-    not(target_os = "macos"),
-    expect(
-        clippy::useless_conversion,
-        reason = "the block count is 32 bits wide on macOS"
-    )
-)]
-fn free_bytes(path: &Path) -> Option<u64> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut volume = MaybeUninit::<libc::statvfs>::zeroed();
-    // SAFETY: the path is NUL terminated and `volume` is a live buffer of the right type
-    let status = unsafe { libc::statvfs(c_path.as_ptr(), volume.as_mut_ptr()) };
-    if status != 0 {
-        return None;
+/// What macOS holds on the volume and gives back on its own, which no step can free.
+fn say_held(home: &Path, paint: Paint) {
+    if let Some(purgeable) = volume::purgeable_bytes(home).filter(|bytes| *bytes > 0) {
+        ui::say(&paint.dim(&format!(
+            "{} more is purgeable, macOS frees it when the disk runs low",
+            Human(purgeable)
+        )));
     }
-    // SAFETY: statvfs returned 0, so it filled the buffer
-    let volume = unsafe { volume.assume_init() };
-    Some(u64::from(volume.f_bavail).saturating_mul(volume.f_frsize))
+    match volume::local_snapshots() {
+        0 => {}
+        count => ui::say(&paint.dim(&format!(
+            "{count} Time Machine local snapshots keep deleted files until macOS removes them"
+        ))),
+    }
 }
 
 fn free_text(home: &Path) -> String {
-    free_bytes(home).map_or_else(|| "unknown".to_owned(), |bytes| Human(bytes).to_string())
+    volume::free_bytes(home).map_or_else(|| "unknown".to_owned(), |bytes| Human(bytes).to_string())
 }
 
 struct Session {
@@ -528,7 +530,7 @@ fn list(steps: &[Step], guard: &Guard, paint: Paint) {
 }
 
 /// Lists the paths, or what is in them, largest first by what removing each one frees.
-fn du(depth: Depth, paths: &[PathBuf], home: &Path, paint: Paint) {
+fn du(depth: Depth, shown: Rows, paths: &[PathBuf], home: &Path, paint: Paint) {
     let mut rows: Vec<(String, Size, Option<SystemTime>)> = Vec::new();
     let mut total = Tally::default();
     let mut listed: Vec<PathBuf> = Vec::new();
@@ -586,12 +588,27 @@ fn du(depth: Depth, paths: &[PathBuf], home: &Path, paint: Paint) {
         let modified = paint.dim(&format!("{:<10}", ui::date(modified)));
         ui::say(&format!("{allocated} {unique} {frees}  {modified}  {name}"));
     };
+    let is_small = |size: &Size| shown == Rows::Large && size.allocated < LISTED_MIN_BYTES;
+    let small: Vec<&(String, Size, Option<SystemTime>)> =
+        rows.iter().filter(|(_, size, _)| is_small(size)).collect();
+    // One small entry reads better as itself
+    let is_folded = small.len() > 1;
     for (name, size, modified) in &rows {
-        line(name, *size, *modified);
+        if !(is_folded && is_small(size)) {
+            line(name, *size, *modified);
+        }
+    }
+    if is_folded {
+        let name = paint.dim(&format!("{} entries under 1M, -a lists them", small.len()));
+        let size = small.iter().map(|(_, size, _)| *size).sum();
+        let modified = small.iter().filter_map(|(_, _, modified)| *modified).max();
+        line(&name, size, modified);
     }
     if rows.len() > 1 {
         line(&paint.bold("total"), total.size(), total.newest());
     }
+    ui::say(&paint.dim(&format!("free space: {}", free_text(home))));
+    say_held(home, paint);
 }
 
 fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
@@ -671,6 +688,7 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
             ui::say("Empty the Trash to release what was moved there, or pass --empty-trash.");
         }
     }
+    say_held(home, paint);
     Ok(())
 }
 
@@ -722,7 +740,7 @@ fn run() -> Result<()> {
     match request {
         Request::Help | Request::Version => {}
         Request::List => list(&config.steps, &guard, paint),
-        Request::Du(depth, paths) => du(depth, &paths, guard.home(), paint),
+        Request::Du(depth, rows, paths) => du(depth, rows, &paths, guard.home(), paint),
         Request::Clean(request) => {
             let session = Session {
                 mode: request.mode,
