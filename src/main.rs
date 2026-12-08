@@ -5,6 +5,7 @@ mod cargo;
 mod config;
 mod guard;
 mod plan;
+mod rustup;
 mod secrets;
 mod size;
 mod ui;
@@ -600,7 +601,10 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
             match &mut step.action {
                 Action::Trash { age: Some(age), .. } => age.days = days,
                 Action::Cargo { days: age, .. } => *age = days,
-                Action::Trash { age: None, .. } | Action::Run(_) | Action::Worktrees { .. } => {}
+                Action::Trash { age: None, .. }
+                | Action::Run(_)
+                | Action::Worktrees { .. }
+                | Action::Toolchains { .. } => {}
             }
         }
     }

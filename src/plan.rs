@@ -15,6 +15,7 @@ use crate::{
     cargo::{self, Sweep},
     config::{Action, Age, Each, Step},
     guard::{Guard, Kind},
+    rustup,
     size::{self, Size, Tally},
     worktrees::{self, Caution, Worktree},
 };
@@ -88,7 +89,10 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
         // Said only when the step had something to take, an app that is not installed is no news
         let had_work = match &step.action {
             Action::Trash { patterns, .. } => !matches(patterns, home).is_empty(),
-            Action::Run(_) | Action::Worktrees { .. } | Action::Cargo { .. } => true,
+            Action::Run(_)
+            | Action::Worktrees { .. }
+            | Action::Cargo { .. }
+            | Action::Toolchains { .. } => true,
         };
         let reason = step.skipped.clone().filter(|_| had_work)?;
         return Some(Plan {
@@ -113,6 +117,12 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
         }
         Action::Worktrees { roots } => plan_worktrees(roots, guard, care),
         Action::Cargo { roots, days } => plan_cargo(roots, *days, now, guard, care),
+        Action::Toolchains { roots } => {
+            let rustup_home =
+                env::var_os("RUSTUP_HOME").map_or_else(|| home.join(".rustup"), PathBuf::from);
+            let unused = rustup::unused(&rustup_home, &resolve(roots, home));
+            plan_trash(trash_targets(unused, None, now), guard, care)
+        }
     };
     if work == Work::Nothing && kept.is_empty() {
         return None;
@@ -216,7 +226,8 @@ fn plan_worktrees(roots: &[String], guard: &Guard, care: Care) -> (Work, Vec<Kep
 }
 
 /// What no build since the cutoff used in each target folder under the roots. A folder with no
-/// layout cargo is known to write goes whole, and only when nothing in it changed since then.
+/// layout cargo is known to write goes whole, only when it is named `target` and nothing in it
+/// changed since then.
 fn plan_cargo(
     roots: &[String],
     days: u64,
@@ -240,9 +251,10 @@ fn plan_cargo(
             Sweep::Parts(parts) => parts,
             Sweep::Whole => Vec::new(),
             Sweep::Unknown => {
-                let is_old = Tally::of(&folder)
-                    .newest()
-                    .is_some_and(|newest| newest < cutoff);
+                let is_old = folder.ends_with("target")
+                    && Tally::of(&folder)
+                        .newest()
+                        .is_some_and(|newest| newest < cutoff);
                 if !is_old {
                     continue;
                 }
@@ -559,6 +571,73 @@ mod tests {
             target_paths(&plan),
             [home.join("code/stale/target")],
             "an active build, a folder with no marker, a hidden folder and a second spelling stay"
+        );
+    }
+
+    #[test]
+    fn a_cargo_step_takes_parts_of_a_live_folder_and_an_unreadable_one_only_as_target() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let now = SystemTime::now();
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n";
+        let unit = |folder: &str, hash: &str, days_old: u32| {
+            let fingerprint = home.join(folder).join("debug/.fingerprint").join(hash);
+            write(&fingerprint.join("lib-x.json"), days_old, now);
+            fs::write(fingerprint.join("lib-x.json"), "{\"deps\":[]}").unwrap();
+            fs::write(fingerprint.join("lib-x"), "").unwrap();
+            for name in ["lib-x.json", "lib-x"] {
+                File::options()
+                    .write(true)
+                    .open(fingerprint.join(name))
+                    .unwrap()
+                    .set_modified(now - DAY * days_old)
+                    .unwrap();
+            }
+        };
+        for folder in [
+            "code/live/target",
+            "code/odd/build-out",
+            "code/plain/target",
+        ] {
+            write(&home.join(folder).join("CACHEDIR.TAG"), 40, now);
+            fs::write(home.join(folder).join("CACHEDIR.TAG"), tag).unwrap();
+        }
+        write(&home.join("code/live/target/debug/.cargo-lock"), 40, now);
+        unit("code/live/target", "new-aaaaaaaaaaaaaaaa", 0);
+        unit("code/live/target", "old-bbbbbbbbbbbbbbbb", 40);
+        // No profile folder in these two, so only their age can say anything
+        for folder in ["code/odd/build-out", "code/plain/target"] {
+            write(&home.join(folder).join("blob"), 40, now);
+            for path in [home.join(folder).join("CACHEDIR.TAG"), home.join(folder)] {
+                File::open(path)
+                    .unwrap()
+                    .set_modified(now - DAY * 40)
+                    .unwrap();
+            }
+        }
+
+        let mut step = trash_step(&[], None);
+        step.action = Action::Cargo {
+            roots: vec!["~/code".to_owned()],
+            days: 14,
+        };
+        let plan = plan(&step, &guard(&home), now, Care::Careful).unwrap();
+        let Work::Trash(targets) = &plan.work else {
+            panic!("expected a trash plan");
+        };
+        let mut found: Vec<(&Path, &[PathBuf])> = targets
+            .iter()
+            .map(|target| (&*target.path, &*target.parts))
+            .collect();
+        found.sort();
+        let old = home.join("code/live/target/debug/.fingerprint/old-bbbbbbbbbbbbbbbb");
+        assert_eq!(
+            found,
+            [
+                (&*home.join("code/live/target"), &[old][..]),
+                (&*home.join("code/plain/target"), &[][..]),
+            ],
+            "a folder cargo tagged under another name stays when its layout is not known"
         );
     }
 

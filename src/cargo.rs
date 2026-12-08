@@ -23,6 +23,9 @@ const PROFILE_DEPTH: usize = 5;
 /// Cargo writes this file into every target folder, and names itself in it.
 const TAG: &str = "CACHEDIR.TAG";
 
+/// The first line of every cache tag, from the specification at bford.info/cachedir.
+const SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+
 /// Cargo holds one of these in a profile folder while it builds there.
 const LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
@@ -136,12 +139,14 @@ pub(crate) fn is_building(target: &Path) -> bool {
     profiles(target).iter().any(|profile| is_locked(profile))
 }
 
-fn is_target(folder: &Path) -> bool {
-    fs::read_to_string(folder.join(TAG)).is_ok_and(|tag| tag.contains("created by cargo"))
+/// Whether cargo made the folder for its build output.
+pub(crate) fn is_target(folder: &Path) -> bool {
+    fs::read_to_string(folder.join(TAG))
+        .is_ok_and(|tag| tag.starts_with(SIGNATURE) && tag.contains("created by cargo"))
 }
 
 /// The folders in `folder`, without symlinks and without evicted iCloud folders.
-fn folders(folder: &Path) -> Vec<PathBuf> {
+pub(crate) fn folders(folder: &Path) -> Vec<PathBuf> {
     fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -316,6 +321,8 @@ mod tests {
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
+    const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+
     fn write(path: &Path, text: &str, days_old: u32, now: SystemTime) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
@@ -342,8 +349,7 @@ mod tests {
 
     fn target(root: &Path) -> PathBuf {
         let target = root.join("project/target");
-        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo.\n";
-        write(&target.join(TAG), tag, 0, SystemTime::now());
+        write(&target.join(TAG), CARGO_TAG, 0, SystemTime::now());
         target
     }
 
@@ -497,26 +503,28 @@ mod tests {
         let real = target(&root);
         write(
             &real.join("debug/nested/target/CACHEDIR.TAG"),
-            "created by cargo",
+            CARGO_TAG,
             0,
             now,
         );
         write(&root.join("docs/target/chapter.md"), "", 0, now);
+        let other = format!("{SIGNATURE}\n# made by another tool\n");
+        write(&root.join("other/target/CACHEDIR.TAG"), &other, 0, now);
         write(
-            &root.join("other/target/CACHEDIR.TAG"),
-            "made by another tool",
+            &root.join("note/target/CACHEDIR.TAG"),
+            "created by cargo",
             0,
             now,
         );
         write(
             &root.join(".hidden/x/target/CACHEDIR.TAG"),
-            "created by cargo",
+            CARGO_TAG,
             0,
             now,
         );
         write(
             &root.join("node_modules/x/target/CACHEDIR.TAG"),
-            "created by cargo",
+            CARGO_TAG,
             0,
             now,
         );

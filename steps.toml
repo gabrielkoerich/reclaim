@@ -13,6 +13,8 @@
 #   cargo_targets  folders to look for cargo target folders in, up to six levels down. With
 #              older_than_days, the build output no build since then compiled or depends on goes to
 #              the Trash. A target folder where a build is running stays.
+#   rust_toolchains  folders to look for rust-toolchain files in. The toolchains of rustup that
+#              none of them pins go to the Trash, except the default and the linked ones.
 #   needs            a program that must be on PATH
 #   check            a shell command that must succeed, asked again right before the step runs
 #   skipped          what to say when the check fails, without it the step is dropped silently
@@ -163,6 +165,20 @@ group = "builds"
 older_than_days = 14
 note = "cargo build output no recent build used, a later build makes it again"
 cargo_targets = [
+    "~/Projects", "~/projects", "~/Code", "~/code", "~/src", "~/dev", "~/Developer", "~/work",
+    "~/repos", "~/git", "~/.worktrees",
+]
+
+# Toolchains pile up as projects move their pin. One stays when it is the default, when rustup
+# override sets it for a folder, when it is linked, or when a rust-toolchain file up to six levels
+# under a code folder names its channel.
+
+[[step]]
+name = "rustup-toolchains"
+group = "builds"
+consent = "always-ask"
+note = "toolchains no rust-toolchain file pins, rustup installs one again when a project asks for it"
+rust_toolchains = [
     "~/Projects", "~/projects", "~/Code", "~/code", "~/src", "~/dev", "~/Developer", "~/work",
     "~/repos", "~/git", "~/.worktrees",
 ]

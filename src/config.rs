@@ -46,6 +46,8 @@ pub(crate) enum Action {
     /// Moves cargo build output that no build of the last `days` used to the Trash, in the
     /// target folders under the roots.
     Cargo { roots: Vec<String>, days: u64 },
+    /// Moves the toolchains of rustup that nothing under the roots pins to the Trash.
+    Toolchains { roots: Vec<String> },
 }
 
 /// Keeps a step to what was last modified more than `days` ago.
@@ -113,6 +115,8 @@ struct RawStep {
     worktrees: Vec<String>,
     #[serde(default)]
     cargo_targets: Vec<String>,
+    #[serde(default)]
+    rust_toolchains: Vec<String>,
     older_than_days: Option<u64>,
     #[serde(default)]
     each: Each,
@@ -126,59 +130,52 @@ impl TryFrom<RawStep> for Step {
     type Error = anyhow::Error;
 
     fn try_from(raw: RawStep) -> Result<Self> {
-        let has_age = raw.older_than_days.is_some();
         if raw.has.is_some() && raw.paths.is_empty() {
             bail!("step {}: has needs paths", raw.name);
         }
         if raw.skipped.is_some() && raw.check.is_none() {
             bail!("step {}: skipped needs check", raw.name);
         }
-        if !raw.cargo_targets.is_empty() {
-            if raw.run.is_some() || !raw.paths.is_empty() || !raw.worktrees.is_empty() {
-                bail!(
-                    "step {}: set only one of run, paths, worktrees and cargo_targets",
-                    raw.name
-                );
-            }
-            let Some(days) = raw.older_than_days else {
-                bail!("step {}: cargo_targets needs older_than_days", raw.name);
-            };
-            return Ok(Self {
-                name: raw.name,
-                group: raw.group,
-                needs: raw.needs,
-                check: raw.check,
-                skipped: raw.skipped,
-                action: Action::Cargo {
-                    roots: raw.cargo_targets,
-                    days,
-                },
-                consent: raw.consent,
-                note: raw.note,
-            });
-        }
-        let action = match (raw.run, raw.paths.is_empty(), raw.worktrees.is_empty()) {
-            (Some(command), true, true) if !has_age => Action::Run(command),
-            (None, true, false) if !has_age => Action::Worktrees {
-                roots: raw.worktrees,
-            },
-            (None, false, true) => Action::Trash {
+        let kinds = [
+            raw.run.is_some(),
+            !raw.paths.is_empty(),
+            !raw.worktrees.is_empty(),
+            !raw.cargo_targets.is_empty(),
+            !raw.rust_toolchains.is_empty(),
+        ];
+        let action = match (kinds, raw.run, raw.older_than_days) {
+            ([true, false, false, false, false], Some(command), None) => Action::Run(command),
+            ([false, true, false, false, false], _, days) => Action::Trash {
                 patterns: raw.paths,
-                age: raw.older_than_days.map(|days| Age {
+                age: days.map(|days| Age {
                     days,
                     each: raw.each,
                 }),
                 marker: raw.has,
             },
-            (None, true, true) => bail!(
-                "step {}: set run, paths, worktrees or cargo_targets",
+            ([false, false, true, false, false], _, None) => Action::Worktrees {
+                roots: raw.worktrees,
+            },
+            ([false, false, false, true, false], _, Some(days)) => Action::Cargo {
+                roots: raw.cargo_targets,
+                days,
+            },
+            ([false, false, false, true, false], _, None) => {
+                bail!("step {}: cargo_targets needs older_than_days", raw.name)
+            }
+            ([false, false, false, false, true], _, None) => Action::Toolchains {
+                roots: raw.rust_toolchains,
+            },
+            ([false, false, false, false, false], ..) => bail!(
+                "step {}: set run, paths, worktrees, cargo_targets or rust_toolchains",
                 raw.name
             ),
-            (Some(_), true, true) | (None, true, false) => {
-                bail!("step {}: older_than_days needs paths", raw.name)
-            }
+            (kinds, ..) if kinds.iter().filter(|set| **set).count() == 1 => bail!(
+                "step {}: older_than_days needs paths or cargo_targets",
+                raw.name
+            ),
             _ => bail!(
-                "step {}: set only one of run, paths and worktrees",
+                "step {}: set only one of run, paths, worktrees, cargo_targets and rust_toolchains",
                 raw.name
             ),
         };
