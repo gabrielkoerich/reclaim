@@ -5,7 +5,7 @@ use std::{
     panic,
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
 };
@@ -16,6 +16,17 @@ const MOST_PLANNERS: usize = 8;
 /// How many steps run at once.
 pub(crate) const RUNNERS: usize = 4;
 
+/// Stops the pool handing out work when the thread that holds it panics.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// About one planner per core, at most [`MOST_PLANNERS`].
 pub(crate) fn planners() -> usize {
     thread::available_parallelism()
@@ -24,7 +35,8 @@ pub(crate) fn planners() -> usize {
 }
 
 /// Calls `work` on every item with at most `workers` threads, and returns the results in the
-/// order of `items`. A panic in `work` panics here once every thread has stopped.
+/// order of `items`. After a panic in `work` no item starts, and the panic goes on from here
+/// once every thread has stopped.
 pub(crate) fn map<T, R, F>(items: &[T], workers: usize, work: F) -> Vec<R>
 where
     T: Sync,
@@ -32,12 +44,14 @@ where
     F: Fn(&T) -> R + Sync,
 {
     let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
     let done: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::with_capacity(items.len()));
     thread::scope(|scope| {
         let handles: Vec<_> = (0..workers.clamp(1, items.len().max(1)))
             .map(|_| {
                 scope.spawn(|| {
-                    loop {
+                    let _stop = StopOnPanic(&stopped);
+                    while !stopped.load(Ordering::Relaxed) {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(item) = items.get(index) else {
                             break;
@@ -63,7 +77,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{panic::AssertUnwindSafe, time::Duration};
 
     use super::*;
 
@@ -91,6 +105,25 @@ mod tests {
             running.fetch_sub(1, Ordering::SeqCst);
         });
         assert!(most.load(Ordering::SeqCst) <= 3, "more than 3 ran at once");
+    }
+
+    #[test]
+    fn a_panic_goes_on_and_stops_the_pool() {
+        let started = AtomicUsize::new(0);
+        let items: Vec<u64> = (0..100).collect();
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            map(&items, 2, |item| {
+                started.fetch_add(1, Ordering::SeqCst);
+                assert!(*item != 0, "the first item fails");
+                thread::sleep(Duration::from_millis(5));
+            })
+        }));
+        assert!(result.is_err(), "the panic was swallowed");
+        assert!(
+            started.load(Ordering::SeqCst) < 10,
+            "{} items started after the panic",
+            started.load(Ordering::SeqCst)
+        );
     }
 
     #[test]
