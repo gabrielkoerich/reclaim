@@ -43,7 +43,7 @@ Without a terminal, the checklist is a typed prompt that takes numbers such as `
 
 With `--yes`, every step runs without the checklist, except the always-ask steps and the forced ones, which still need a tick. `-n` and `--yes` together are an error.
 
-Files go to the Trash: `~/.Trash` on macOS, and the freedesktop Trash on Linux, `$XDG_DATA_HOME/Trash` or `~/.local/share/Trash` by default. A path on another mount goes to a `.Trash-$uid` folder at the top of that mount. Add `--empty-trash` to empty it at the end. On macOS Finder empties it, on Linux reclaim deletes what is in the home Trash and leaves the Trash of other mounts. A command step, such as `brew cleanup`, runs with its output held until it ends.
+Files go to the Trash: `~/.Trash` on macOS, and the freedesktop Trash on Linux, `$XDG_DATA_HOME/Trash` or `~/.local/share/Trash` by default. Add `--empty-trash` to empty it at the end. On macOS Finder empties it, on Linux reclaim deletes what is in the home Trash, never anything on another filesystem. reclaim refuses a Trash outside the home folder, a relative `XDG_DATA_HOME`, and a Trash, `files` or `info` folder that is a symlink or belongs to another user. A command step, such as `brew cleanup`, runs with its output held until it ends.
 
 At the end, a report shows what was cleaned, what is in the Trash and what was not cleaned:
 
@@ -168,9 +168,9 @@ An entry of `protect` can be a glob, such as `~/work/*/data`. It protects the fo
 
 On macOS, reclaim reads the clone id and the clone count of each file from APFS. Clones of one file share an id, so their blocks count once in `real`. They count in `frees` only when every clone is inside the folder you measure.
 
-On Linux, reclaim asks for the extents of each file of 64K or more with FIEMAP. Extents flagged shared, by a btrfs or XFS reflink or a btrfs snapshot, count as shared. Clones of one file start with the same shared extent, so their blocks count once in `real`. The filesystem does not say how many files share an extent, so a shared extent never counts in `frees`, even when every clone is inside the folder. ext4 shares nothing, so there all three sizes agree.
+On Linux, reclaim asks for the extents of each file of 64K or more with FIEMAP, on btrfs, XFS, bcachefs and OCFS2 only. Extents flagged shared, by a btrfs or XFS reflink or a btrfs snapshot, count as shared. Clones of one file start with the same shared extent, so their blocks count once in `real`. The filesystem does not say how many files share an extent, so a shared extent never counts in `frees`, even when every clone is inside the folder. ext4 shares nothing, so there all three sizes agree.
 
-A walk never leaves the filesystem it starts on. A network or FUSE mount in the home folder, such as sshfs, rclone, onedriver or gvfs, would download every file it lists. `reclaim du` lists such a folder as "another filesystem, not walked". Name the mount itself to measure it.
+A walk never leaves the filesystem it starts on. A network or FUSE mount in the home folder, such as sshfs, rclone, onedriver or gvfs, would download every file it lists. `reclaim du` lists such a folder as "another filesystem, not walked". Name the mount itself to measure it. A step never takes a path on another filesystem or a folder that holds one, since its dates and size are unknown and the move would carry the mount into the Trash.
 
 ## Limits
 
@@ -178,7 +178,6 @@ A walk never leaves the filesystem it starts on. A network or FUSE mount in the 
 - A clone that was edited after cloning counts only its own blocks, so `frees` can be lower than the truth.
 - Large folders are slow: ten million files take minutes.
 - An iCloud folder that is not downloaded counts as empty. Listing one would make macOS download it.
-- On Linux, a path on another mount whose top folder you cannot write is copied into the home Trash, which frees nothing on the home volume until the Trash is emptied.
 - A toolchain you only use as `cargo +name` has no pin file, so `rustup-toolchains` offers it.
 
 ## Safety
