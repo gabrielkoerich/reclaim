@@ -572,6 +572,9 @@ fn matches(patterns: &[String], home: &Path) -> Vec<PathBuf> {
 }
 
 fn old_files(root: PathBuf, cutoff: SystemTime) -> Vec<PathBuf> {
+    let Ok(device) = fs::symlink_metadata(&root).map(|metadata| metadata.dev()) else {
+        return Vec::new();
+    };
     let mut files: Vec<PathBuf> = Vec::new();
     let mut pending: Vec<PathBuf> = vec![root];
     while let Some(current) = pending.pop() {
@@ -579,6 +582,10 @@ fn old_files(root: PathBuf, cutoff: SystemTime) -> Vec<PathBuf> {
             continue;
         };
         if metadata.is_dir() {
+            if !size::may_enter(&metadata, device) {
+                continue;
+            }
+
             if let Ok(entries) = fs::read_dir(&current) {
                 pending.extend(entries.flatten().map(|entry| entry.path()));
             }
@@ -757,6 +764,7 @@ mod tests {
             },
             consent: Consent::Default,
             note: None,
+            os: None,
         }
     }
 

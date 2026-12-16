@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt as _},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -157,8 +157,11 @@ pub(crate) fn is_target(folder: &Path) -> bool {
         .is_ok_and(|tag| tag.starts_with(SIGNATURE) && tag.contains("created by cargo"))
 }
 
-/// The folders in `folder`, without symlinks and without evicted iCloud folders.
+/// The folders in `folder` on its filesystem, without symlinks and evicted iCloud folders.
 pub(crate) fn folders(folder: &Path) -> Vec<PathBuf> {
+    let Some(device) = size::device(folder) else {
+        return Vec::new();
+    };
     fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -166,7 +169,7 @@ pub(crate) fn folders(folder: &Path) -> Vec<PathBuf> {
         .filter(|entry| {
             entry
                 .metadata()
-                .is_ok_and(|metadata| metadata.is_dir() && !size::is_dataless(&metadata))
+                .is_ok_and(|metadata| size::may_enter(&metadata, device))
         })
         .map(|entry| entry.path())
         .collect()
@@ -308,6 +311,7 @@ fn tag_of(path: &Path) -> Option<&str> {
 /// When the newest regular file under `folder` was modified. A folder's own date is left out:
 /// copying a target folder for a new worktree resets those and keeps the dates of the files.
 fn newest_file(folder: &Path) -> Option<SystemTime> {
+    let device = size::device(folder)?;
     let mut newest: Option<SystemTime> = None;
     let mut pending: Vec<PathBuf> = vec![folder.to_path_buf()];
     while let Some(current) = pending.pop() {
@@ -315,10 +319,10 @@ fn newest_file(folder: &Path) -> Option<SystemTime> {
             let Ok(metadata) = entry.metadata() else {
                 continue;
             };
-            // Listing an evicted iCloud folder downloads it, its own date still counts
-            if metadata.is_dir() && !size::is_dataless(&metadata) {
+            // Listing an evicted iCloud folder or a mount downloads it, its own date still counts
+            if size::may_enter(&metadata, device) {
                 pending.push(entry.path());
-            } else {
+            } else if !metadata.is_dir() || metadata.dev() == device {
                 newest = newest.max(metadata.modified().ok());
             }
         }

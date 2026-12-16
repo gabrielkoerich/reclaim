@@ -17,6 +17,11 @@ use std::{
     mem::MaybeUninit,
     os::{macos::fs::MetadataExt as _, unix::ffi::OsStrExt},
 };
+#[cfg(target_os = "linux")]
+use std::{
+    fs::File,
+    os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _},
+};
 
 use crate::secrets;
 
@@ -25,6 +30,14 @@ const BLOCK: u64 = 512;
 
 /// More walkers than this stop helping, the volume is the limit.
 const MAX_WALKERS: usize = 8;
+
+/// Smaller files are not asked for shared extents, the extra open costs more than they share.
+#[cfg(target_os = "linux")]
+const CLONE_MIN: u64 = 64 * 1024;
+
+/// Extents asked for in one FIEMAP call.
+#[cfg(target_os = "linux")]
+const EXTENTS: usize = 64;
 
 /// Disk usage of a file or a tree, in bytes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -116,7 +129,7 @@ pub(crate) fn parse(text: &str) -> Option<u64> {
 /// What the file system says about a file that is, or was, one side of a clone.
 #[derive(Debug, Clone, Copy)]
 struct Cloned {
-    /// Shared by every clone of one file, until a clone is written to.
+    /// Shared by every clone of one file, until a clone is written to. Unique on its volume.
     family: u64,
     /// How many files are in the family, on the whole volume.
     references: u32,
@@ -136,9 +149,12 @@ struct Family {
 pub(crate) struct Tally {
     allocated: u64,
     private: u64,
-    families: HashMap<u64, Family>,
+    /// By device and family, as a family is unique only on its volume.
+    families: HashMap<(u64, u64), Family>,
     newest: Option<SystemTime>,
     secret: Option<PathBuf>,
+    /// Folders on another filesystem than the tree, left out.
+    mounts: Vec<PathBuf>,
 }
 
 impl Tally {
@@ -149,8 +165,8 @@ impl Tally {
         };
         let mut tally = Self::default();
         tally.add(path, &metadata);
-        if metadata.is_dir() && !is_dataless(&metadata) {
-            tally.merge(walk(path));
+        if may_enter(&metadata, metadata.dev()) {
+            tally.merge(walk(path, metadata.dev()));
         }
         tally
     }
@@ -163,7 +179,7 @@ impl Tally {
             self.secret = Some(path.to_path_buf());
         }
         let cloned = if metadata.is_file() {
-            cloned(path)
+            cloned(path, metadata)
         } else {
             None
         };
@@ -173,7 +189,8 @@ impl Tally {
         };
         let private = cloned.private.min(allocated);
         self.private += private;
-        let family = self.families.entry(cloned.family).or_insert(Family {
+        let key = (metadata.dev(), cloned.family);
+        let family = self.families.entry(key).or_insert(Family {
             seen: 0,
             references: cloned.references,
             shared: 0,
@@ -183,6 +200,11 @@ impl Tally {
         family.shared = family.shared.max(allocated - private);
     }
 
+    /// Notes a folder on another filesystem, which the walk does not enter.
+    fn leave_out(&mut self, mount: PathBuf) {
+        self.mounts.push(mount);
+    }
+
     pub(crate) fn merge(&mut self, other: Self) {
         self.allocated += other.allocated;
         self.private += other.private;
@@ -190,6 +212,7 @@ impl Tally {
         if self.secret.is_none() {
             self.secret = other.secret;
         }
+        self.mounts.extend(other.mounts);
         for (id, theirs) in other.families {
             match self.families.get_mut(&id) {
                 Some(ours) => {
@@ -212,6 +235,11 @@ impl Tally {
     /// One key or secret found in the tree, if it has any.
     pub(crate) fn secret(&self) -> Option<&Path> {
         self.secret.as_deref()
+    }
+
+    /// The folders in the tree on another filesystem, which were not walked.
+    pub(crate) fn mounts(&self) -> &[PathBuf] {
+        &self.mounts
     }
 
     pub(crate) fn size(&self) -> Size {
@@ -243,8 +271,22 @@ struct Queue {
     busy: usize,
 }
 
-/// Counts everything under `root`, not `root` itself, with several threads.
-fn walk(root: &Path) -> Tally {
+/**
+ * A walk stays on the filesystem it starts on. A network or FUSE mount in the home folder, such as
+ * sshfs, rclone or gvfs, would download every file it lists, as an evicted iCloud folder does
+ **/
+pub(crate) fn may_enter(metadata: &fs::Metadata, device: u64) -> bool {
+    metadata.is_dir() && metadata.dev() == device && !is_dataless(metadata)
+}
+
+/// The device of the filesystem that holds `path`, following a symlink.
+pub(crate) fn device(path: &Path) -> Option<u64> {
+    fs::metadata(path).ok().map(|metadata| metadata.dev())
+}
+
+/// Counts everything under `root`, not `root` itself, with several threads. Folders on another
+/// device than `device` are listed in the tally, not walked.
+fn walk(root: &Path, device: u64) -> Tally {
     let queue = Mutex::new(Queue {
         folders: vec![root.to_path_buf()],
         busy: 0,
@@ -255,7 +297,7 @@ fn walk(root: &Path) -> Tally {
 
     thread::scope(|scope| {
         let workers: Vec<_> = (0..walkers)
-            .map(|_| scope.spawn(|| walker(&queue, &wake, &hard_links)))
+            .map(|_| scope.spawn(|| walker(&queue, &wake, &hard_links, device)))
             .collect();
         let mut total = Tally::default();
         for worker in workers {
@@ -265,7 +307,12 @@ fn walk(root: &Path) -> Tally {
     })
 }
 
-fn walker(queue: &Mutex<Queue>, wake: &Condvar, hard_links: &Mutex<HashSet<(u64, u64)>>) -> Tally {
+fn walker(
+    queue: &Mutex<Queue>,
+    wake: &Condvar,
+    hard_links: &Mutex<HashSet<(u64, u64)>>,
+    device: u64,
+) -> Tally {
     let mut tally = Tally::default();
     loop {
         let folder = {
@@ -292,9 +339,14 @@ fn walker(queue: &Mutex<Queue>, wake: &Condvar, hard_links: &Mutex<HashSet<(u64,
                 continue;
             };
             let path = entry.path();
+            if metadata.is_dir() && metadata.dev() != device {
+                tally.leave_out(path);
+                continue;
+            }
+
             if metadata.is_dir() {
                 tally.add(&path, &metadata);
-                if !is_dataless(&metadata) {
+                if may_enter(&metadata, device) {
                     found.push(path);
                 }
 
@@ -327,7 +379,7 @@ fn walker(queue: &Mutex<Queue>, wake: &Condvar, hard_links: &Mutex<HashSet<(u64,
  * the set of attributes that came back, then each attribute in bit order, aligned to four bytes
  **/
 #[cfg(target_os = "macos")]
-fn cloned(path: &Path) -> Option<Cloned> {
+fn cloned(path: &Path, _metadata: &fs::Metadata) -> Option<Cloned> {
     /// Set in the extended flags of a file that is, or was, one side of a clone.
     const EF_MAY_SHARE_BLOCKS: u64 = 0x1;
     /// Missing from the libc crate, from `sys/attr.h`.
@@ -387,9 +439,109 @@ fn cloned(path: &Path) -> Option<Cloned> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
-fn cloned(_path: &Path) -> Option<Cloned> {
+/**
+ * Linux has no clone id or count, so FIEMAP lists the extents of the file and the ones flagged
+ * shared count as the family of the first, which every clone of one file shares. The file system
+ * cannot say whether every file that shares an extent is in the tree, so a shared extent never
+ * counts in `frees`. A btrfs snapshot shares extents too. ext4 shares none
+ **/
+#[cfg(target_os = "linux")]
+fn cloned(path: &Path, metadata: &fs::Metadata) -> Option<Cloned> {
+    if metadata.blocks() * BLOCK < CLONE_MIN {
+        return None;
+    }
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let (first, shared) = shared_extents(&file)?;
+    let allocated = metadata.blocks() * BLOCK;
+    Some(Cloned {
+        family: first,
+        references: u32::MAX,
+        private: allocated.saturating_sub(shared),
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn cloned(_path: &Path, _metadata: &fs::Metadata) -> Option<Cloned> {
     None
+}
+
+/// One extent in the reply of `FS_IOC_FIEMAP`, a `struct fiemap_extent` of `linux/fiemap.h`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Extent {
+    logical: u64,
+    physical: u64,
+    length: u64,
+    reserved64: [u64; 2],
+    flags: u32,
+    reserved: [u32; 3],
+}
+
+/// A `struct fiemap` with room for [`EXTENTS`] extents.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Fiemap {
+    start: u64,
+    length: u64,
+    flags: u32,
+    mapped_extents: u32,
+    extent_count: u32,
+    reserved: u32,
+    extents: [Extent; EXTENTS],
+}
+
+/// The physical start of the first shared extent of the file and the bytes of all shared ones,
+/// or `None` when nothing is shared or the file system has no FIEMAP.
+#[cfg(target_os = "linux")]
+fn shared_extents(file: &File) -> Option<(u64, u64)> {
+    /// `_IOWR('f', 11, struct fiemap)` from `linux/fs.h`, signed where musl takes an int.
+    #[cfg(target_env = "musl")]
+    const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660B_u32.cast_signed();
+    #[cfg(not(target_env = "musl"))]
+    const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660B;
+    const FIEMAP_EXTENT_LAST: u32 = 0x1;
+    const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
+
+    let mut first: Option<u64> = None;
+    let mut bytes: u64 = 0;
+    let mut start: u64 = 0;
+    loop {
+        let mut request = Fiemap {
+            start,
+            length: u64::MAX - start,
+            flags: 0,
+            mapped_extents: 0,
+            extent_count: u32::try_from(EXTENTS).ok()?,
+            reserved: 0,
+            extents: [Extent::default(); EXTENTS],
+        };
+        // SAFETY: the descriptor is open for the call, and the request is a live `struct fiemap`
+        // with room for the `extent_count` extents it asks for
+        let status = unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP, &raw mut request) };
+        if status != 0 {
+            return None;
+        }
+        let mapped = usize::try_from(request.mapped_extents).ok()?.min(EXTENTS);
+        let extents = request.extents.get(..mapped)?;
+        for extent in extents {
+            if extent.flags & FIEMAP_EXTENT_SHARED != 0 {
+                first.get_or_insert(extent.physical);
+                bytes = bytes.saturating_add(extent.length);
+            }
+        }
+        match extents.last() {
+            Some(last) if last.flags & FIEMAP_EXTENT_LAST == 0 => {
+                start = last.logical.saturating_add(last.length);
+            }
+            Some(_) | None => break,
+        }
+    }
+    first.map(|first| (first, bytes))
 }
 
 /// An evicted iCloud folder holds no blocks, and listing it blocks until macOS downloads it.
@@ -408,9 +560,11 @@ pub(crate) fn is_dataless(_metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
-    use std::process::Command;
-    use std::time::Duration;
+    use std::{
+        env,
+        process::{Command, Stdio},
+        time::Duration,
+    };
 
     use super::*;
 
@@ -496,7 +650,75 @@ mod tests {
         assert_eq!(measure(folder.path()).allocated, once);
     }
 
-    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_on_another_filesystem_is_listed_not_walked() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("top"), vec![1_u8; 1024 * 1024]).unwrap();
+        let mount = folder.path().join("mount");
+        fs::create_dir_all(mount.join("deep")).unwrap();
+        fs::write(mount.join("deep/file"), vec![2_u8; 4 * 1024 * 1024]).unwrap();
+        let device = device(folder.path()).unwrap();
+
+        let same = walk(folder.path(), device);
+        assert!(same.mounts().is_empty(), "{:?}", same.mounts());
+        assert!(same.size().allocated >= 5 * MEGABYTE, "{:?}", same.size());
+
+        // Walked as if it started on another device, every folder in it is a mount
+        let other = walk(folder.path(), device.wrapping_add(1));
+        assert_eq!(other.mounts(), [mount]);
+        assert!(other.size().allocated < 2 * MEGABYTE, "{:?}", other.size());
+    }
+
+    /// CI mounts a tmpfs at `RECLAIM_TEST_MOUNT`, inside a folder of the test volume.
+    #[test]
+    fn a_real_mount_inside_the_tree_is_not_walked() {
+        let Some(mount) = env::var_os("RECLAIM_TEST_MOUNT").map(PathBuf::from) else {
+            return;
+        };
+        let outside = mount.parent().unwrap();
+        assert_ne!(
+            device(&mount),
+            device(outside),
+            "{} is no mount",
+            mount.display()
+        );
+        fs::write(mount.join("big"), vec![3_u8; 4 * 1024 * 1024]).unwrap();
+
+        let tally = Tally::of(outside);
+        assert_eq!(tally.mounts(), [mount.as_path()]);
+        assert!(tally.size().allocated < 4 * MEGABYTE, "{:?}", tally.size());
+        assert!(
+            measure(&mount).allocated >= 4 * MEGABYTE,
+            "named, it is walked"
+        );
+    }
+
+    /// Clones `original` to `to`, or returns false when the volume cannot. `RECLAIM_EXPECT_CLONE=1`
+    /// makes a volume that cannot an error, so a broken probe never skips the test in CI.
+    fn clone_file(original: &Path, to: &Path) -> bool {
+        let mut command = Command::new("cp");
+        if cfg!(target_os = "macos") {
+            command.arg("-c");
+        } else {
+            command.arg("--reflink=always");
+        }
+        let cloned = command
+            .arg(original)
+            .arg(to)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        let expected =
+            cfg!(target_os = "macos") || env::var("RECLAIM_EXPECT_CLONE").as_deref() == Ok("1");
+        assert!(
+            cloned || !expected,
+            "cp could not clone in {}, the volume must clone",
+            original.display()
+        );
+        cloned
+    }
+
     #[test]
     fn clones_free_their_blocks_only_when_all_are_removed() {
         let folder = tempfile::tempdir().unwrap();
@@ -506,26 +728,18 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         let original = inside.join("original");
         fs::write(&original, vec![7_u8; 4 * 1024 * 1024]).unwrap();
+        // Written out, so the extents are on disk before FIEMAP reads them
+        fs::File::open(&original).unwrap().sync_all().unwrap();
         let alone = measure(&original);
         assert_eq!(
             alone.frees, alone.allocated,
             "no clone yet, nothing is shared"
         );
 
-        let clone = |to: &Path| {
-            let cloned = Command::new("cp")
-                .arg("-c")
-                .arg(&original)
-                .arg(to)
-                .status()
-                .unwrap();
-            assert!(
-                cloned.success(),
-                "cp -c needs a volume with clones, such as APFS"
-            );
-        };
-        clone(&inside.join("clone"));
-        clone(&outside.join("clone"));
+        if !clone_file(&original, &inside.join("clone")) {
+            return;
+        }
+        assert!(clone_file(&original, &outside.join("clone")));
 
         let one = measure(&inside.join("clone"));
         assert_eq!(one.allocated, alone.allocated);
@@ -548,10 +762,16 @@ mod tests {
 
         let all = measure(folder.path());
         assert!(all.allocated >= 3 * alone.allocated, "got {all:?}");
-        assert!(
-            all.frees >= alone.allocated,
-            "every clone is inside, got {all:?}"
-        );
-        assert!(all.frees < 2 * alone.allocated, "got {all:?}");
+        if cfg!(target_os = "macos") {
+            assert!(
+                all.frees >= alone.allocated,
+                "every clone is inside, got {all:?}"
+            );
+            assert!(all.frees < 2 * alone.allocated, "got {all:?}");
+        } else {
+            // Linux cannot count the files that share an extent, so shared blocks never free
+            assert!(all.frees < alone.allocated, "got {all:?}");
+            assert!(all.unique < 2 * alone.allocated, "got {all:?}");
+        }
     }
 }

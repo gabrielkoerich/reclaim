@@ -20,6 +20,7 @@ use std::{
     collections::HashSet,
     env, fs,
     io::{self, IsTerminal},
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     ptr,
@@ -29,7 +30,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    config::{Action, Consent, Step},
+    config::{Action, Consent, Os, Step},
     guard::{Guard, Kind},
     pick::Row,
     plan::{Care, Kept, Plan, Target, Work},
@@ -212,9 +213,24 @@ fn parse_du(args: impl Iterator<Item = String>) -> Result<Request> {
     Ok(Request::Du(depth, rows, paths))
 }
 
-/// The steps to run: the named ones, or every step that is not opt-in. A forced step also
-/// needs `--force`, and naming it without that is an error.
-fn select(steps: Vec<Step>, names: &[String], forced: bool) -> Result<Vec<Step>> {
+/// The steps to run on `os`: the named ones, or every step that is not opt-in. Naming a forced
+/// step without `--force`, or a step of another system, is an error.
+fn select(steps: Vec<Step>, names: &[String], forced: bool, os: Os) -> Result<Vec<Step>> {
+    for name in names {
+        let named: Vec<&Step> = steps
+            .iter()
+            .filter(|step| &step.name == name || step.group.as_ref() == Some(name))
+            .collect();
+        let elsewhere = named
+            .iter()
+            .find_map(|step| step.os.filter(|_| !step.runs_on(os)));
+        if let Some(only) = elsewhere
+            && !named.iter().any(|step| step.runs_on(os))
+        {
+            bail!("{name} runs only on {}, see reclaim --list", only.name());
+        }
+    }
+    let steps: Vec<Step> = steps.into_iter().filter(|step| step.runs_on(os)).collect();
     if names.is_empty() {
         return Ok(steps
             .into_iter()
@@ -860,28 +876,16 @@ fn run_in(shell: &str, command: &str, home: &Path, out: &mut Block, paint: Paint
     }
 }
 
-/// Empties the Trash through Finder, and says whether it worked.
-fn empty_trash(paint: Paint) -> bool {
-    let script = r#"tell application "Finder" to empty trash"#;
-    let emptied = Command::new("osascript")
-        .args(["-e", script])
-        .status()
-        .is_ok_and(|status| status.success());
-    if !emptied {
+/// Empties the Trash, and says whether it worked.
+fn empty_trash(home: &Path, paint: Paint) -> bool {
+    let emptied = bin::empty(home);
+    if let Err(error) = &emptied {
         ui::say(&format!(
-            "  {} could not empty the Trash",
+            "  {} could not empty the Trash: {error}",
             paint.red("failed:")
         ));
     }
-    emptied
-}
-
-/// What the Trash in the home folder holds, as `du` counts it. `None` when it cannot be listed,
-/// as macOS refuses without Full Disk Access
-fn trash_size(home: &Path) -> Option<u64> {
-    let trash = home.join(".Trash");
-    fs::read_dir(&trash).ok()?;
-    Some(Tally::of(&trash).size().allocated)
+    emptied.is_ok()
 }
 
 fn list(steps: &[Step], guard: &Guard, paint: Paint) {
@@ -913,11 +917,11 @@ fn list(steps: &[Step], guard: &Guard, paint: Paint) {
     ui::say(&paint.dim("and the home folder, each top-level folder of it, and every git checkout"));
 }
 
-/// Lists the paths, or what is in them, largest first by what removing each one frees.
-fn du(depth: Depth, shown: Rows, paths: &[PathBuf], home: &Path, paint: Paint) {
-    let mut rows: Vec<(String, Size, Option<SystemTime>)> = Vec::new();
-    let mut total = Tally::default();
+/// The entries `du` measures, and the folders among them on another filesystem than the folder
+/// that holds them.
+fn du_entries(depth: Depth, paths: &[PathBuf], paint: Paint) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut listed: Vec<PathBuf> = Vec::new();
+    let mut mounts: Vec<PathBuf> = Vec::new();
     for path in paths {
         if fs::symlink_metadata(path).is_err() {
             ui::note(&format!(
@@ -927,15 +931,31 @@ fn du(depth: Depth, shown: Rows, paths: &[PathBuf], home: &Path, paint: Paint) {
             ));
             continue;
         }
-        let entries: Vec<PathBuf> = match fs::read_dir(path) {
-            Ok(entries) if depth == Depth::Entries => {
-                entries.flatten().map(|entry| entry.path()).collect()
+        let entries: Vec<PathBuf> = match (fs::read_dir(path), size::device(path)) {
+            (Ok(entries), Some(device)) if depth == Depth::Entries => {
+                let (inside, other): (Vec<PathBuf>, Vec<PathBuf>) = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .partition(|entry| {
+                        !fs::symlink_metadata(entry)
+                            .is_ok_and(|metadata| metadata.is_dir() && metadata.dev() != device)
+                    });
+                mounts.extend(other);
+                inside
             }
             _ => vec![path.clone()],
         };
         listed.extend(entries);
     }
 
+    (listed, mounts)
+}
+
+/// Lists the paths, or what is in them, largest first by what removing each one frees.
+fn du(depth: Depth, shown: Rows, paths: &[PathBuf], home: &Path, paint: Paint) {
+    let mut rows: Vec<(String, Size, Option<SystemTime>)> = Vec::new();
+    let mut total = Tally::default();
+    let (listed, mut mounts) = du_entries(depth, paths, paint);
     let label = |entry: &Path| ui::short(entry, home);
     let spinner = Spinner::start(
         listed.iter().map(|entry| label(entry)).collect(),
@@ -955,9 +975,11 @@ fn du(depth: Depth, shown: Rows, paths: &[PathBuf], home: &Path, paint: Paint) {
             name
         };
         rows.push((name, tally.size(), tally.newest()));
+        mounts.extend(tally.mounts().iter().cloned());
         total.merge(tally);
     }
     spinner.finish();
+    mounts.sort();
 
     rows.sort_by(|(a_name, a, _), (b_name, b, _)| {
         let key = |size: &Size| (size.frees, size.unique, size.allocated);
@@ -991,6 +1013,19 @@ fn du(depth: Depth, shown: Rows, paths: &[PathBuf], home: &Path, paint: Paint) {
         let size = small.iter().map(|(_, size, _)| *size).sum();
         let modified = small.iter().filter_map(|(_, _, modified)| *modified).max();
         line(&name, size, modified);
+    }
+    for mount in &mounts {
+        // Named as the rows are, by file name when it is an entry of the one folder listed
+        let name = match (paths, mount.file_name()) {
+            ([only], Some(name)) if depth == Depth::Entries && mount.parent() == Some(only) => {
+                name.to_string_lossy().into_owned()
+            }
+            _ => ui::short(mount, home),
+        };
+        ui::say(&paint.dim(&format!(
+            "{:>7} {:>7} {:>7}  {:<10}  {name}/  another filesystem, not walked",
+            "-", "-", "-", ""
+        )));
     }
     if rows.len() > 1 {
         line(&paint.bold("total"), total.size(), total.newest());
@@ -1062,7 +1097,12 @@ fn dry_run(plans: &[Plan], session: &Session) {
 }
 
 fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
-    let mut steps = select(steps, &request.names, request.care == Care::Force)?;
+    let mut steps = select(
+        steps,
+        &request.names,
+        request.care == Care::Force,
+        Os::current(),
+    )?;
     if let Some(days) = request.days {
         for step in &mut steps {
             match &mut step.action {
@@ -1139,9 +1179,9 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     // Always a question: the Trash also holds what the user put there
     let mut emptying = Emptying::NotAsked;
     if request.trash == Trash::Empty {
-        let items = fs::read_dir(home.join(".Trash")).map_or(0, Iterator::count);
+        let items = bin::items(home);
         let what = format!("empty the Trash for good, all {items} items in it");
-        emptying = if ui::confirm(&what, &session.tty, paint) && empty_trash(paint) {
+        emptying = if ui::confirm(&what, &session.tty, paint) && empty_trash(home, paint) {
             Emptying::Done
         } else {
             Emptying::NotDone
@@ -1154,7 +1194,9 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
         unticked: &unticked,
         idle: &idle,
         quiet: &quiet,
-        trash: trash_size(home),
+        trash: bin::size(home),
+        trash_folder: &bin::folder(home),
+        headless: bin::is_headless(),
         emptying,
         free: (before, volume::free_bytes(home)),
     };
@@ -1210,12 +1252,18 @@ fn run() -> Result<()> {
         .ok()
         .and_then(|here| here.canonicalize().ok());
     let guard = Guard::new(home, here).protecting(&config.protect);
+    let here: Vec<Step> = config
+        .steps
+        .iter()
+        .filter(|step| step.runs_on(Os::current()))
+        .cloned()
+        .collect();
 
     match request {
         Request::Help | Request::Version => {}
-        Request::List => list(&config.steps, &guard, paint),
+        Request::List => list(&here, &guard, paint),
         Request::Du(depth, rows, paths) => du(depth, rows, &paths, guard.home(), paint),
-        Request::Why(path) => why(&path, &config.steps, &guard, paint),
+        Request::Why(path) => why(&path, &here, &guard, paint),
         Request::Clean(request) => {
             let session = Session {
                 mode: request.mode,
@@ -1256,6 +1304,7 @@ mod tests {
             action: Action::Run("true".to_owned()),
             consent,
             note: None,
+            os: None,
         }
     }
 
@@ -1534,18 +1583,18 @@ mod tests {
             step("npm", Some("caches"), Consent::AlwaysAsk),
         ];
         assert_eq!(
-            names(&select(steps.clone(), &[], false).unwrap()),
+            names(&select(steps.clone(), &[], false, Os::Macos).unwrap()),
             ["uv", "npm"]
         );
         assert_eq!(
-            names(&select(steps.clone(), &args("templates"), false).unwrap()),
+            names(&select(steps.clone(), &args("templates"), false, Os::Macos).unwrap()),
             ["templates"]
         );
         assert_eq!(
-            names(&select(steps.clone(), &args("caches"), false).unwrap()),
+            names(&select(steps.clone(), &args("caches"), false, Os::Macos).unwrap()),
             ["uv", "npm"]
         );
-        assert!(select(steps, &args("nope"), false).is_err());
+        assert!(select(steps, &args("nope"), false, Os::Macos).is_err());
     }
 
     #[test]
@@ -1554,15 +1603,52 @@ mod tests {
             step("uv", Some("caches"), Consent::Default),
             step("hf-cache", Some("models"), Consent::Forced),
         ];
-        assert_eq!(names(&select(steps.clone(), &[], true).unwrap()), ["uv"]);
-        assert!(select(steps.clone(), &args("hf-cache"), false).is_err());
         assert_eq!(
-            names(&select(steps.clone(), &args("models"), false).unwrap()),
+            names(&select(steps.clone(), &[], true, Os::Macos).unwrap()),
+            ["uv"]
+        );
+        assert!(select(steps.clone(), &args("hf-cache"), false, Os::Macos).is_err());
+        assert_eq!(
+            names(&select(steps.clone(), &args("models"), false, Os::Macos).unwrap()),
             Vec::<&str>::new()
         );
         assert_eq!(
-            names(&select(steps, &args("hf-cache"), true).unwrap()),
+            names(&select(steps, &args("hf-cache"), true, Os::Macos).unwrap()),
             ["hf-cache"]
+        );
+    }
+
+    #[test]
+    fn a_step_of_another_system_is_hidden_and_naming_it_is_an_error() {
+        let mac = |name: &str, group: Option<&str>| Step {
+            os: Some(Os::Macos),
+            ..step(name, group, Consent::Default)
+        };
+        let steps = vec![
+            step("uv", Some("caches"), Consent::Default),
+            mac("library-caches", Some("caches")),
+            mac("xcode-derived-data", Some("xcode")),
+            mac("simulator-data", None),
+        ];
+        assert_eq!(
+            names(&select(steps.clone(), &[], false, Os::Linux).unwrap()),
+            ["uv"]
+        );
+        assert_eq!(
+            names(&select(steps.clone(), &args("caches"), false, Os::Linux).unwrap()),
+            ["uv"],
+            "a group keeps the steps of this system"
+        );
+        for name in ["library-caches", "xcode", "simulator-data"] {
+            let error = select(steps.clone(), &args(name), false, Os::Linux).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("{name} runs only on macOS, see reclaim --list")
+            );
+        }
+        assert_eq!(
+            names(&select(steps, &args("xcode"), false, Os::Macos).unwrap()),
+            ["xcode-derived-data"]
         );
     }
 }

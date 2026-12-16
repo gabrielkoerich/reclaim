@@ -1,16 +1,22 @@
-//! Moves paths to the Trash, many small ones as one folder, and keeps a log of each.
+//! Moves paths to the Trash, many small ones as one folder, and keeps a log of each. Measures
+//! and empties the Trash of the user.
 
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::{
+    env,
     fs::{self, File},
-    io::Write as _,
+    io::{self, Write as _},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(not(target_os = "macos"))]
+use std::{ffi::OsStr, os::unix::fs::PermissionsExt as _};
 
 #[cfg(target_os = "macos")]
 use trash::macos::{DeleteMethod, TrashContextExtMacos};
 
-use crate::ui;
+use crate::{size::Tally, ui};
 
 /// More paths than this go to the Trash as one folder, not as that many loose items.
 const BUNDLE_OVER: usize = 50;
@@ -144,9 +150,132 @@ fn move_to_trash(paths: &[&Path]) -> Result<(), String> {
     context.delete_all(paths).map_err(|error| error.to_string())
 }
 
+/// The freedesktop Trash: the home Trash, or `.Trash-$uid` at the top of another mount.
 #[cfg(not(target_os = "macos"))]
-fn move_to_trash(_paths: &[&Path]) -> Result<(), String> {
-    Err("the Trash is only supported on macOS for now".to_owned())
+fn move_to_trash(paths: &[&Path]) -> Result<(), String> {
+    trash::delete_all(paths).map_err(|error| error.to_string())
+}
+
+/// The folder of the user's Trash.
+#[cfg(target_os = "macos")]
+pub(crate) fn folder(home: &Path) -> PathBuf {
+    home.join(".Trash")
+}
+
+/// The folder of the user's Trash, where the trash crate puts what it moves.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn folder(home: &Path) -> PathBuf {
+    folder_in(home, env::var_os("XDG_DATA_HOME").as_deref())
+}
+
+/// The home Trash of the freedesktop spec. The trash crate takes any `XDG_DATA_HOME` that is set,
+/// so this does too, to measure the folder it writes
+#[cfg(not(target_os = "macos"))]
+fn folder_in(home: &Path, xdg_data_home: Option<&OsStr>) -> PathBuf {
+    match xdg_data_home.filter(|data| !data.is_empty()) {
+        Some(data) => Path::new(data).join("Trash"),
+        None => home.join(".local/share/Trash"),
+    }
+}
+
+/// Where the items of the Trash are, one entry per item.
+fn items_folder(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        folder(home)
+    } else {
+        folder(home).join("files")
+    }
+}
+
+/// How many items the Trash holds.
+pub(crate) fn items(home: &Path) -> usize {
+    fs::read_dir(items_folder(home)).map_or(0, Iterator::count)
+}
+
+/// What the items in the Trash take, as `du` counts them. `None` when it cannot be listed, as
+/// macOS refuses without Full Disk Access. A Trash that was never made holds nothing.
+pub(crate) fn size(home: &Path) -> Option<u64> {
+    let folder = folder(home);
+    let parts = if cfg!(target_os = "macos") {
+        vec![folder]
+    } else {
+        vec![folder.join("files"), folder.join("info")]
+    };
+    let mut tally = Tally::default();
+    for part in parts {
+        match fs::read_dir(&part) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    tally.merge(Tally::of(&entry.path()));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(tally.size().allocated)
+}
+
+/// Whether no desktop runs, so no file manager ever empties the Trash.
+pub(crate) fn is_headless() -> bool {
+    !cfg!(target_os = "macos")
+        && ["DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"]
+            .iter()
+            .all(|name| env::var_os(name).is_none_or(|value| value.is_empty()))
+}
+
+/// Empties the Trash through Finder.
+#[cfg(target_os = "macos")]
+pub(crate) fn empty(_home: &Path) -> Result<(), String> {
+    let script = r#"tell application "Finder" to empty trash"#;
+    let status = Command::new("osascript")
+        .args(["-e", script])
+        .status()
+        .map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!("Finder: {status}"));
+    }
+    Ok(())
+}
+
+/// Empties the home Trash: every item, its info file and the cache of folder sizes. The Trash of
+/// other mounts stays.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn empty(home: &Path) -> Result<(), String> {
+    let folder = folder(home);
+    for part in ["files", "info"] {
+        let entries = match fs::read_dir(folder.join(part)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{}: {error}", folder.join(part).display())),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            purge(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    match fs::remove_file(folder.join("directorysizes")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.to_string()),
+        Ok(()) | Err(_) => Ok(()),
+    }
+}
+
+/// Deletes `path` for good without following symlinks. A read-only folder, such as one of the Go
+/// module cache, is made writable first, as Finder does.
+#[cfg(not(target_os = "macos"))]
+fn purge(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return fs::remove_file(path);
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in fs::read_dir(path)? {
+        purge(&entry?.path())?;
+    }
+    fs::remove_dir(path)
 }
 
 /// Appends the paths to `trashed.log` in the state folder, to trace a mistake.
@@ -180,6 +309,9 @@ fn log(home: &Path, paths: &[&Path]) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "macos"))]
+    use std::os::unix::fs::symlink;
+
     use super::*;
 
     #[test]
@@ -243,6 +375,44 @@ mod tests {
         assert_eq!(trashed.moved, [paths[0]]);
         assert_eq!(trashed.error.as_deref(), Some("the volume has no Trash"));
         assert_eq!(trash_each(&paths[1..], |_| Ok(())).moved, &paths[1..]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_trash_follows_xdg_data_home() {
+        let home = Path::new("/home/someone");
+        assert_eq!(
+            folder_in(home, None),
+            Path::new("/home/someone/.local/share/Trash")
+        );
+        assert_eq!(
+            folder_in(home, Some(OsStr::new(""))),
+            Path::new("/home/someone/.local/share/Trash")
+        );
+        assert_eq!(
+            folder_in(home, Some(OsStr::new("/data"))),
+            Path::new("/data/Trash")
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn purge_deletes_read_only_folders_and_not_what_a_link_points_to() {
+        let root = tempfile::tempdir().unwrap();
+        let kept = root.path().join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("file"), "stays").unwrap();
+        let item = root.path().join("item");
+        fs::create_dir_all(item.join("mod/pkg")).unwrap();
+        fs::write(item.join("mod/pkg/go.mod"), "module x").unwrap();
+        symlink(&kept, item.join("link")).unwrap();
+        for folder in ["mod/pkg", "mod"] {
+            fs::set_permissions(item.join(folder), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        purge(&item).unwrap();
+        assert!(!item.exists(), "the item is gone");
+        assert_eq!(fs::read_to_string(kept.join("file")).unwrap(), "stays");
     }
 
     #[test]
