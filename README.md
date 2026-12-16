@@ -80,7 +80,7 @@ The built-in steps cover:
 - Docker's and Podman's dangling images, Docker's build cache, unavailable simulators, and Xcode's DerivedData and device support files
 - sessions older than 30 days of Claude Code, Codex, opencode and Grok, and the scratch folders of Claude Code background jobs after three days
 
-`simulator-data` runs only when you name it and erases every simulator. `gradle` runs only when you name it and takes all of `~/.gradle/caches`, as Gradle prunes what it has not used in a month by itself. `hf-cache` runs only when you name it with `--force`, it is marked as forced in the checklist, and it needs a tick even with `--yes`. It takes Hugging Face models downloaded over a month ago, and the cache cannot tell a model in daily use from an unused one.
+`simulator-data` runs only when you name it and erases every simulator. `gradle` runs only when you name it and takes all of `$GRADLE_USER_HOME/caches`, as Gradle prunes what it has not used in a month by itself. An artifact whose repository is gone does not come back. `hf-cache` runs only when you name it with `--force`, it is marked as forced in the checklist, and it needs a tick even with `--yes`. It takes Hugging Face models downloaded over a month ago, and the cache cannot tell a model in daily use from an unused one.
 
 Apple's own caches, such as CloudKit, are never touched. JetBrains caches are left out on both systems, as they also hold the local history of each project. Nothing needs root, so apt, dnf, snap and the journal are left to their own tools. More than 50 files from one step go to the Trash as one folder that keeps their layout.
 
@@ -147,7 +147,7 @@ run = "pnpm store prune"
 
 A step with `os = "macos"` or `os = "linux"` applies only on that system. On any other it is not listed in `--list`, the checklist or `-n`, a group leaves it out, and naming it is an error. The built-in steps for Xcode, the simulators and `~/Library` are macOS only. A macOS step and a Linux step may share a name, such as `chrome-cache`, and a step of yours with that name replaces both.
 
-A path in `paths` or `protect` can start with `$XDG_CACHE_HOME`, `$XDG_DATA_HOME` or `$XDG_STATE_HOME`. Each is `~/.cache`, `~/.local/share` or `~/.local/state` when it is unset or not an absolute path, as the XDG spec says.
+A path in `paths` or `protect` can start with `$XDG_CACHE_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME` or `$GRADLE_USER_HOME`. Each is `~/.cache`, `~/.local/share`, `~/.local/state` or `~/.gradle` when it is unset or not an absolute path, as the XDG spec says. A `*` or `[` in the value or in the home folder matches only itself.
 
 A step does one of three things:
 
@@ -185,12 +185,12 @@ A walk never leaves the filesystem it starts on. A network or FUSE mount in the 
 
 ## Safety
 
-Every path is checked twice, when the plan is made and again right before it goes to the Trash. A path stays when:
+Every path is checked twice, when the plan is made and again right before it goes to the Trash. On macOS the checks ignore case, as the volume does, so `~/Library/mobile documents` is iCloud Drive. A path stays when:
 
 - it is outside your home folder, or a symlink leads it outside
 - it is your home folder or a top-level folder of it, such as `~/Documents` or `~/.cache`
 - it is inside Documents, Desktop, Downloads, Pictures, Movies, Music, `.ssh`, `.gnupg`, `.aws`, `.kube`, the keychains, Mail, Messages, iCloud or an iOS backup, or it holds one of them
-- it is inside or holds `~/.local/share/keyrings`, `~/.mozilla`, `~/.thunderbird`, Flatpak app data in `~/.var/app`, or a user dir from `~/.config/user-dirs.dirs`, such as a translated `~/Documentos`
+- it is inside or holds `~/.local/share/keyrings`, `~/.local/share/kwalletd`, `~/.local/share/evolution`, the browser profiles in `~/.config` and `~/.mozilla`, `~/.thunderbird`, Flatpak app data in `~/.var/app`, or a user dir from `~/.config/user-dirs.dirs`, such as a translated `~/Documentos`
 - it is inside Dropbox, Nextcloud, pCloudDrive, OneDrive or Insync
 - it is the Trash, is in it or holds it, since only `--empty-trash` empties the Trash
 - it is a git checkout

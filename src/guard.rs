@@ -5,11 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{bin, config::expand};
+use crate::{
+    bin,
+    config::{self, expand},
+};
 
 /// Folders under the home folder that hold what cannot be made again. Nothing inside them goes,
 /// and no folder that holds one.
-pub(crate) const PERSONAL: [&str; 26] = [
+pub(crate) const PERSONAL: [&str; 32] = [
     "Documents",
     "Desktop",
     "Downloads",
@@ -28,6 +31,12 @@ pub(crate) const PERSONAL: [&str; 26] = [
     "Library/CloudStorage",
     "Library/Application Support/MobileSync",
     ".local/share/keyrings",
+    ".local/share/kwalletd",
+    ".local/share/evolution",
+    ".config/google-chrome",
+    ".config/BraveSoftware",
+    ".config/chromium",
+    ".config/mozilla",
     ".mozilla",
     ".thunderbird",
     ".var/app",
@@ -88,10 +97,25 @@ impl Guard {
             return self;
         };
         for folder in user_dirs(&text, &self.home) {
-            let folder = folder.canonicalize().unwrap_or(folder);
-            if !self.personal.contains(&folder) {
-                self.personal.push(folder.clone());
-                self.user_dirs.push(folder);
+            // Both forms, as home may be reached through a link, as /home is on Silverblue
+            let canonical = folder.canonicalize().ok();
+            let forms = [Some(folder), canonical];
+            if !forms
+                .iter()
+                .flatten()
+                .any(|form| is_under(form, &self.home))
+            {
+                continue;
+            }
+            for form in forms.into_iter().flatten() {
+                if self.personal.contains(&form) {
+                    continue;
+                }
+
+                if is_under(&form, &self.home) && !self.user_dirs.contains(&form) {
+                    self.user_dirs.push(form.clone());
+                }
+                self.personal.push(form);
             }
         }
         self
@@ -102,15 +126,12 @@ impl Guard {
     pub(crate) fn protecting(mut self, folders: &[String]) -> Self {
         for folder in folders {
             // A folder protects all that is in it, so a trailing /** says nothing more
-            let folder = folder.strip_suffix("/**").unwrap_or(folder);
-            let folder = expand(folder, &self.home);
-            let is_glob = folder
-                .to_str()
-                .is_some_and(|text| text.contains(['*', '?', '[']));
+            let written = folder.strip_suffix("/**").unwrap_or(folder);
+            let folder = expand(written, &self.home);
             // The literal path stays too, so a name such as `[2024] Trip` or a broken pattern
             // still protects the folder it names
-            let mut matched: Vec<PathBuf> = match folder.to_str() {
-                Some(pattern) if is_glob => glob::glob(pattern)
+            let mut matched: Vec<PathBuf> = match config::glob(written, &self.home) {
+                Some(pattern) if pattern.contains(['*', '?', '[']) => glob::glob(&pattern)
                     .map(|paths| paths.flatten().collect())
                     .unwrap_or_default(),
                 _ => Vec::new(),
@@ -161,36 +182,43 @@ impl Guard {
         if self
             .here
             .as_deref()
-            .is_some_and(|here| here.starts_with(path))
+            .is_some_and(|here| folded(here).starts_with(folded(path)))
         {
             return Some("the current folder is inside it");
         }
+        // A symlink goes as the link, so its name is kept as written, with the case folded
         let real = path.file_name().map(|name| resolved.join(name));
-        let is_protected = self.protected.iter().any(|folder| {
-            let inside_it = |path: &Path| path.starts_with(folder) || folder.starts_with(path);
-            inside_it(path) || real.as_deref().is_some_and(inside_it)
-        });
-        if is_protected {
+        let paths: Vec<PathBuf> = [Some(path), real.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(folded)
+            .collect();
+        let is_in = |folders: &[PathBuf]| {
+            folders
+                .iter()
+                .map(|folder| folded(folder))
+                .any(|folder| paths.iter().any(|path| path.starts_with(&folder)))
+        };
+        let holds = |folders: &[PathBuf]| {
+            folders
+                .iter()
+                .map(|folder| folded(folder))
+                .any(|folder| paths.iter().any(|path| folder.starts_with(path)))
+        };
+        if is_in(&self.protected) || holds(&self.protected) {
             return Some("it is protected in your steps file");
         }
-        let is_trash = self.trash.iter().any(|folder| {
-            let inside_it = |path: &Path| path.starts_with(folder) || folder.starts_with(path);
-            inside_it(path) || real.as_deref().is_some_and(inside_it)
-        });
-        if is_trash {
+        if is_in(&self.trash) || holds(&self.trash) {
             return Some("it is the Trash, is in it or holds it, only --empty-trash empties it");
         }
         if kind == Kind::Worktree {
             return None;
         }
 
-        let paths = [Some(path), real.as_deref()];
-        let is_in = |folder: &PathBuf| paths.iter().flatten().any(|path| path.starts_with(folder));
-        if self.personal.iter().any(is_in) {
+        if is_in(&self.personal) {
             return Some("it is in a folder of personal data");
         }
-        let holds = |folder: &PathBuf| paths.iter().flatten().any(|path| folder.starts_with(path));
-        if self.personal.iter().any(holds) {
+        if holds(&self.personal) {
             return Some("it holds a folder of personal data");
         }
         if path.join(".git").exists() {
@@ -201,9 +229,22 @@ impl Guard {
 }
 
 /**
+ * A path as the guard compares it. A macOS volume ignores case unless it was made case-sensitive,
+ * so `~/Library/mobile documents` is iCloud Drive. Folding on a case-sensitive volume only keeps
+ * more
+ **/
+fn folded(path: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/**
  * The folders of an XDG `user-dirs.dirs`, written as `XDG_DOCUMENTS_DIR="$HOME/Documentos"`. The
- * spec allows only a path under `$HOME/` or an absolute one. A folder that is the home folder, as
- * a desktop set to `$HOME/`, or outside it is left out
+ * spec allows only a path under `$HOME/` or an absolute one, and xdg-user-dirs quotes with `"` and
+ * escapes with `\`. Where each folder is under home is decided by the caller
  **/
 fn user_dirs(text: &str, home: &Path) -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> = Vec::new();
@@ -212,15 +253,14 @@ fn user_dirs(text: &str, home: &Path) -> Vec<PathBuf> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
+        let key = key.trim();
         if line.starts_with('#') || !key.starts_with("XDG_") || !key.ends_with("_DIR") {
             continue;
         }
 
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|value| value.strip_suffix('"'))
-            .unwrap_or(value);
+        let Some(value) = unquoted(value.trim()) else {
+            continue;
+        };
         let folder = match value.strip_prefix("$HOME") {
             Some(rest) if rest.is_empty() || rest.starts_with('/') => {
                 home.join(rest.trim_start_matches('/'))
@@ -228,15 +268,40 @@ fn user_dirs(text: &str, home: &Path) -> Vec<PathBuf> {
             Some(_) => continue,
             None => PathBuf::from(value),
         };
-        let is_under_home = folder.starts_with(home)
-            && folder != home
-            && folder.components().count() > home.components().count()
-            && !folder.components().any(|part| part.as_os_str() == "..");
-        if is_under_home && !folders.contains(&folder) {
+        if folder.is_absolute() && !folders.contains(&folder) {
             folders.push(folder);
         }
     }
     folders
+}
+
+/// A value in double quotes with `\` escapes, in single quotes as it is, or bare. `None` when a
+/// quote is not closed.
+fn unquoted(value: &str) -> Option<String> {
+    if let Some(inner) = value.strip_prefix('\'') {
+        return inner.split_once('\'').map(|(inner, _)| inner.to_owned());
+    }
+
+    let Some(inner) = value.strip_prefix('"') else {
+        return Some(value.to_owned());
+    };
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(next) = chars.next() {
+        match next {
+            '"' => return Some(out),
+            '\\' => out.push(chars.next()?),
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Whether `folder` is inside `home` and not `home` itself, with no `..` in it.
+fn is_under(folder: &Path, home: &Path) -> bool {
+    folder.starts_with(home)
+        && folder.components().count() > home.components().count()
+        && !folder.components().any(|part| part.as_os_str() == "..")
 }
 
 #[cfg(test)]
@@ -500,15 +565,92 @@ XDG_VIDEOS_DIR="/srv/videos"
 XDG_TEMPLATES_DIR="$HOMEX/x"
 # XDG_PUBLICSHARE_DIR="$HOME/Público"
 OTHER="$HOME/x"
+XDG_PUBLICSHARE_DIR = '$HOME/Público'
+XDG_TEMPLATES_DIR="$HOME/Modelos \"novos\""
+XDG_BROKEN_DIR="$HOME/open
+relative_DIR=x
+XDG_RELATIVE_DIR="rel/x"
 "#;
+        let folders = user_dirs(text, home);
         assert_eq!(
-            user_dirs(text, home),
+            folders,
             [
+                home.to_path_buf(),
                 home.join("Documentos"),
                 home.join("Transferências"),
-                home.join("Música")
+                home.join("Música"),
+                home.join("../other"),
+                PathBuf::from("/srv/videos"),
+                home.join("Público"),
+                home.join("Modelos \"novos\""),
             ]
         );
+        let under: Vec<&PathBuf> = folders
+            .iter()
+            .filter(|folder| is_under(folder, home))
+            .collect();
+        assert_eq!(under.len(), 5, "home, .. and /srv are left out: {under:?}");
+    }
+
+    #[test]
+    fn a_user_dir_written_through_a_linked_home_stays() {
+        let (disk, guard) = home();
+        let home = guard.home().to_path_buf();
+        let linked = disk.path().canonicalize().unwrap().join("linked-home");
+        symlink(&home, &linked).unwrap();
+        fs::create_dir_all(home.join("Arquivos/Fotos/2024")).unwrap();
+        fs::create_dir_all(home.join("xdg")).unwrap();
+        let dirs = format!("XDG_PICTURES_DIR=\"{}/Arquivos/Fotos\"\n", linked.display());
+        fs::write(home.join("xdg/user-dirs.dirs"), dirs).unwrap();
+        let guard = guard.with_user_dirs(Some(&home.join("xdg")));
+        assert_eq!(guard.user_dirs(), [home.join("Arquivos/Fotos")]);
+        assert_eq!(
+            guard.refusal(&home.join("Arquivos/Fotos/2024"), Kind::Files),
+            Some("it is in a folder of personal data")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_path_written_in_another_case_is_the_same_folder_on_macos() {
+        let (_disk, guard) = home();
+        let home = guard.home().to_path_buf();
+        for folder in [
+            "Library/Mobile Documents/com~apple~CloudDocs",
+            "Library/Application Support/MobileSync/Backup",
+            "work/Secret/keys",
+            ".local/share/Trash/files",
+        ] {
+            fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let guard = guard.protecting(&["~/work/Secret".to_owned()]);
+        let cases = [
+            (
+                "Library/mobile documents",
+                "it is in a folder of personal data",
+            ),
+            (
+                "library/Mobile Documents/com~apple~CloudDocs",
+                "it is in a folder of personal data",
+            ),
+            (
+                "Library/application support",
+                "it holds a folder of personal data",
+            ),
+            ("work/secret", "it is protected in your steps file"),
+            ("work/SECRET/keys", "it is protected in your steps file"),
+            (
+                ".local/share/trash",
+                "it is the Trash, is in it or holds it, only --empty-trash empties it",
+            ),
+        ];
+        for (path, why) in cases {
+            assert_eq!(
+                guard.refusal(&home.join(path), Kind::Files),
+                Some(why),
+                "{path}"
+            );
+        }
     }
 
     #[test]
