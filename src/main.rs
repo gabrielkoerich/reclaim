@@ -42,8 +42,9 @@ usage: reclaim [-n | --yes] [--force] [--min SIZE] [--days N] [--empty-trash] [n
 Asks before each step. Files go to the Trash.
 
   -n, --dry-run   print the plan and change nothing
-  -y, --yes       do every step without asking, except the ones marked always-ask
-  -f, --force     also take what holds a key or secret, and merged worktrees with changes
+  -y, --yes       do every step without asking, except the always-ask and forced ones
+  -f, --force     also take what holds a key or secret, and merged worktrees with changes,
+                  and allow the forced steps, such as hf-cache, when named
       --min SIZE  skip what frees less, such as 500M or 1G
       --days N    use N days as the age for every step that has one
       --empty-trash  empty the Trash at the end

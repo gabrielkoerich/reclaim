@@ -282,6 +282,30 @@ mod tests {
     }
 
     #[test]
+    fn hugging_face_models_go_only_when_forced() {
+        let steps = merge(BUILT_IN, None).unwrap().steps;
+        let reaching: Vec<&Step> = steps
+            .iter()
+            .filter(|step| {
+                matches!(&step.action, Action::Trash { patterns, .. }
+                    if patterns.iter().any(|pattern| pattern.contains("huggingface")))
+            })
+            .collect();
+        assert!(
+            !reaching.is_empty(),
+            "no step reaches the hub, so this test checks nothing"
+        );
+        for step in reaching {
+            assert_eq!(
+                step.consent,
+                Consent::Forced,
+                "{} must need --force",
+                step.name
+            );
+        }
+    }
+
+    #[test]
     fn user_file_replaces_adds_and_disables() {
         let user = r#"
             disable = ["puppeteer"]
