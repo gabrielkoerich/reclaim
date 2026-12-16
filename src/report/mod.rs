@@ -7,6 +7,7 @@ use std::path::Path;
 
 use self::outcome::{Outcome, Status};
 use crate::{
+    bin::Unknown,
     plan::{self, Going, Kept, Plan, Work},
     size::{Human, Size},
     ui::{self, Paint},
@@ -29,7 +30,7 @@ pub(crate) struct Report<'a> {
     /// The steps that did not apply at all.
     pub(crate) quiet: &'a [String],
     /// What the Trash holds, or why that is unknown.
-    pub(crate) trash: Result<u64, String>,
+    pub(crate) trash: Result<u64, Unknown>,
     pub(crate) trash_folder: &'a Path,
     /// No desktop runs, so nothing empties the Trash unless reclaim does.
     pub(crate) headless: bool,
@@ -252,6 +253,40 @@ fn cleaned(outcomes: &[Outcome], paint: Paint) -> Vec<String> {
 }
 
 /// What this run moved to the Trash, per step, then what the Trash holds now.
+/// What the Trash holds and how the space comes back. A refused Trash only says why, as
+/// `--empty-trash` would refuse it too.
+fn trash_lines(report: &Report<'_>, home: &Path, paint: Paint) -> Vec<String> {
+    let folder = ui::short(report.trash_folder, home);
+    let holds = match &report.trash {
+        Ok(bytes) => format!(
+            "The Trash in {folder} holds {} now.",
+            paint.yellow(&Human(*bytes).to_string())
+        ),
+        Err(Unknown::Unread(what)) => format!("{what}."),
+        Err(Unknown::Refused(why)) => {
+            return vec![format!("  reclaim refuses the Trash: {why}.")];
+        }
+    };
+    let comes_back = match report.emptying {
+        Emptying::Done => "It was emptied, so the space is back.",
+        Emptying::NotDone => "The space comes back only when it is emptied.",
+        Emptying::NotAsked => {
+            "The space comes back only when it is emptied, or pass --empty-trash."
+        }
+    };
+    let mut lines = vec![format!("  {holds} {comes_back}")];
+    if report.headless && report.emptying != Emptying::Done {
+        lines.push(format!(
+            "  {}",
+            paint.dim(
+                "No desktop runs here, so nothing empties the Trash on its own. Pass \
+                 --empty-trash to free the space."
+            )
+        ));
+    }
+    lines
+}
+
 fn in_the_trash(report: &Report<'_>, home: &Path, paint: Paint) -> Vec<String> {
     let rows: Vec<Line> = report
         .outcomes
@@ -268,31 +303,7 @@ fn in_the_trash(report: &Report<'_>, home: &Path, paint: Paint) -> Vec<String> {
     } else {
         table(&rows, paint)
     };
-    let folder = ui::short(report.trash_folder, home);
-    let holds = match &report.trash {
-        Ok(bytes) => format!(
-            "The Trash in {folder} holds {} now.",
-            paint.yellow(&Human(*bytes).to_string())
-        ),
-        Err(why) => format!("{why}."),
-    };
-    let comes_back = match report.emptying {
-        Emptying::Done => "It was emptied, so the space is back.",
-        Emptying::NotDone => "The space comes back only when it is emptied.",
-        Emptying::NotAsked => {
-            "The space comes back only when it is emptied, or pass --empty-trash."
-        }
-    };
-    lines.push(format!("  {holds} {comes_back}"));
-    if report.headless && report.emptying != Emptying::Done {
-        lines.push(format!(
-            "  {}",
-            paint.dim(
-                "No desktop runs here, so nothing empties the Trash on its own. Pass \
-                 --empty-trash to free the space."
-            )
-        ));
-    }
+    lines.extend(trash_lines(report, home, paint));
     for outcome in report.outcomes {
         if let Some(left) = outcome.left_behind() {
             lines.push(format!(
@@ -640,7 +651,7 @@ mod tests {
     #[test]
     fn a_run_that_did_nothing_says_so_in_each_section() {
         let report = Report {
-            trash: Err("~/.Trash could not be read".to_owned()),
+            trash: Err(Unknown::Unread("~/.Trash could not be read".to_owned())),
             free: (None, None),
             ..report(&[], &[])
         };
@@ -734,17 +745,23 @@ mod tests {
     #[test]
     fn a_refused_trash_says_why() {
         let report = Report {
-            trash: Err(
-                "reclaim refuses the Trash: the Trash /Trash is not in the home folder".to_owned(),
-            ),
+            trash: Err(Unknown::Refused(
+                "the Trash /Trash is not in the home folder".to_owned(),
+            )),
             ..report(&[], &[])
         };
-        let expected = "  reclaim refuses the Trash: the Trash /Trash is not in the home folder. \
-                        The space comes back only when it is emptied, or pass --empty-trash.";
-        let lines = render_plain(&report);
+        let expected = "  reclaim refuses the Trash: the Trash /Trash is not in the home folder.";
+        let lines = render_plain(&Report {
+            headless: true,
+            ..report
+        });
         assert!(
             lines.iter().any(|line| line == expected),
             "{expected}\n{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("--empty-trash")),
+            "{lines:#?}"
         );
     }
 
