@@ -319,10 +319,13 @@ fn newest_file(folder: &Path) -> Option<SystemTime> {
             let Ok(metadata) = entry.metadata() else {
                 continue;
             };
-            // Listing an evicted iCloud folder or a mount downloads it, its own date still counts
+            // Listing an evicted iCloud folder downloads it, its own date still counts. A mount
+            // is not listed either, and as what is in it is unknown it counts as changed now
             if size::may_enter(&metadata, device) {
                 pending.push(entry.path());
-            } else if !metadata.is_dir() || metadata.dev() == device {
+            } else if metadata.is_dir() && metadata.dev() != device {
+                newest = newest.max(Some(SystemTime::now()));
+            } else {
                 newest = newest.max(metadata.modified().ok());
             }
         }
