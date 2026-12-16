@@ -25,8 +25,12 @@ jobs:
           DYLINT_RUSTFLAGS: "-D warnings"
         run: cargo dylint --all -- --all-targets
 
-  # Linux only: GitHub's macOS runners queue for hours, so the APFS clone test runs on a Mac before a push
+  # Linux only: GitHub's macOS runners queue for hours, so the APFS clone test runs on a Mac before a push.
+  # On XFS with reflink the clone test must find shared extents, on ext4 it finds none and skips
   test:
+    strategy:
+      matrix:
+        fs: [ext4, xfs]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,11 +39,36 @@ jobs:
           components: clippy, rustfmt
       - run: cargo fmt -- --check
       - run: cargo clippy --all-targets -- -D warnings
+
+      # A tmpfs inside the test folder is a second filesystem, which walks must not enter
+      - name: XFS reflink volume
+        if: matrix.fs == 'xfs'
+        run: |
+          command -v mkfs.xfs >/dev/null || sudo apt-get install -y xfsprogs
+          truncate -s 4G /tmp/xfs.img
+          mkfs.xfs -m reflink=1 /tmp/xfs.img
+          sudo mkdir -p /mnt/xfs && sudo mount -o loop /tmp/xfs.img /mnt/xfs
+          sudo mkdir -p /mnt/xfs/tmp /mnt/xfs/outer/inner
+          sudo mount -t tmpfs -o size=64m tmpfs /mnt/xfs/outer/inner
+          sudo chown -R "$USER" /mnt/xfs
+          echo "TMPDIR=/mnt/xfs/tmp" >> "$GITHUB_ENV"
+          echo "RECLAIM_EXPECT_CLONE=1" >> "$GITHUB_ENV"
+          echo "RECLAIM_TEST_MOUNT=/mnt/xfs/outer/inner" >> "$GITHUB_ENV"
+
       - run: cargo test
+
+  # A real clean of fake caches in a throwaway home, checked in the freedesktop Trash
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.1
+      - run: cargo build --release
+      - run: sh tests/e2e-linux.sh target/release/reclaim
 
   # On main: next version from conventional commits (feat minor, breaking major, else patch)
   version:
-    needs: [dylint, test]
+    needs: [dylint, test, e2e]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Two pushes close together would both compute the same next version
