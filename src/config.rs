@@ -1,6 +1,7 @@
 //! Cleanup steps, read from the built-in list and from the user's file.
 
 use std::{
+    collections::HashSet,
     env,
     ffi::OsString,
     fs, io,
@@ -233,54 +234,81 @@ impl TryFrom<RawStep> for Step {
     }
 }
 
-/// Where the user's steps live: `$XDG_CONFIG_HOME/reclaim/steps.toml`, or under `~/.config`.
+/// Where the user's steps live: `$XDG_CONFIG_HOME/reclaim/steps.toml`, or under `~/.config`
+/// when it is unset or not absolute, as the XDG spec says.
 pub(crate) fn user_file(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
     xdg_config_home
+        .filter(|folder| folder.is_absolute())
         .map_or_else(|| home.join(".config"), Path::to_path_buf)
         .join("reclaim")
         .join("steps.toml")
 }
 
 /// The base folders a path may start with, and the folder under home each one defaults to.
-const XDG: [(&str, &str); 3] = [
+const BASES: [(&str, &str); 4] = [
     ("$XDG_CACHE_HOME", ".cache"),
     ("$XDG_DATA_HOME", ".local/share"),
     ("$XDG_STATE_HOME", ".local/state"),
+    ("$GRADLE_USER_HOME", ".gradle"),
 ];
 
 /// A path or pattern as written in a steps file: a leading `~/` is the home folder, and a
-/// leading `$XDG_CACHE_HOME/`, `$XDG_DATA_HOME/` or `$XDG_STATE_HOME/` is that folder.
+/// leading `$XDG_CACHE_HOME/`, `$XDG_DATA_HOME/`, `$XDG_STATE_HOME/` or `$GRADLE_USER_HOME/` is
+/// that folder.
 pub(crate) fn expand(pattern: &str, home: &Path) -> PathBuf {
     expand_with(pattern, home, |name| env::var_os(name))
 }
 
-/// [`expand`] with the variables from `var`. As the XDG spec says, a value that is not an
-/// absolute path is ignored, and the folder under home is used.
-fn expand_with(pattern: &str, home: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+/// The pattern as a glob, with the folder it starts with escaped, so a `*` or `[` in `HOME` or
+/// in an XDG value matches only itself. `None` when the folder is not UTF-8.
+pub(crate) fn glob(pattern: &str, home: &Path) -> Option<String> {
+    glob_with(pattern, home, |name| env::var_os(name))
+}
+
+/// The folder a pattern starts with and the rest as written. As the XDG spec says, a value that is
+/// not an absolute path is ignored, and the folder under home is used.
+fn base_with<'a>(
+    pattern: &'a str,
+    home: &Path,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Option<(PathBuf, &'a str)> {
     if let Some(rest) = pattern.strip_prefix("~/") {
-        return home.join(rest);
+        return Some((home.to_path_buf(), rest));
     }
 
-    for (name, default) in XDG {
-        let Some(rest) = pattern.strip_prefix(name) else {
-            continue;
-        };
+    BASES.iter().find_map(|(name, default)| {
+        let rest = pattern.strip_prefix(name)?;
         let rest = match rest.strip_prefix('/') {
             Some(rest) => rest,
             None if rest.is_empty() => rest,
-            None => continue,
+            None => return None,
         };
         let base = var(name.trim_start_matches('$'))
             .map(PathBuf::from)
             .filter(|base| base.is_absolute())
             .unwrap_or_else(|| home.join(default));
-        return if rest.is_empty() {
-            base
-        } else {
-            base.join(rest)
-        };
+        Some((base, rest))
+    })
+}
+
+fn expand_with(pattern: &str, home: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    match base_with(pattern, home, var) {
+        Some((base, "")) => base,
+        Some((base, rest)) => base.join(rest),
+        None => PathBuf::from(pattern),
     }
-    PathBuf::from(pattern)
+}
+
+fn glob_with(pattern: &str, home: &Path, var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
+    let Some((base, rest)) = base_with(pattern, home, var) else {
+        return Some(pattern.to_owned());
+    };
+    let base = glob::Pattern::escape(base.to_str()?);
+    if rest.is_empty() {
+        return Some(base);
+    }
+
+    Some(format!("{}/{rest}", base.trim_end_matches('/')))
 }
 
 /// Loads the built-in steps, then the user's file on top when it exists.
@@ -305,20 +333,24 @@ fn merge(built_in: &str, user: Option<&str>) -> Result<Config> {
     };
 
     let (theirs, disable) = parse(user)?;
-    for step in theirs.steps {
-        // Every step of that name comes after the first, so the first keeps its place
-        match config
-            .steps
-            .iter()
-            .position(|known| known.name == step.name)
-        {
-            Some(first) => {
-                config.steps.retain(|known| known.name != step.name);
-                config.steps.insert(first, step);
+    let names: HashSet<String> = theirs.steps.iter().map(|step| step.name.clone()).collect();
+    let mut mine: Vec<Option<Step>> = theirs.steps.into_iter().map(Some).collect();
+    let mut steps: Vec<Step> = Vec::new();
+    for known in config.steps {
+        if !names.contains(&known.name) {
+            steps.push(known);
+            continue;
+        }
+
+        // The user's steps of that name take the place of the first built-in one
+        for slot in &mut mine {
+            if slot.as_ref().is_some_and(|step| step.name == known.name) {
+                steps.extend(slot.take());
             }
-            None => config.steps.push(step),
         }
     }
+    steps.extend(mine.into_iter().flatten());
+    config.steps = steps;
     config.steps.retain(|step| !disable.contains(&step.name));
     config.protect.extend(theirs.protect);
     Ok(config)
@@ -405,6 +437,37 @@ mod tests {
             .unwrap()
             .steps;
         assert_eq!(disabled.len(), 1);
+
+        let per_system = r#"
+            [[step]]
+            name = "cache"
+            os = "macos"
+            run = "mac clean"
+
+            [[step]]
+            name = "new"
+            run = "true"
+
+            [[step]]
+            name = "cache"
+            os = "linux"
+            run = "linux clean"
+        "#;
+        let steps = merge(built_in, Some(per_system)).unwrap().steps;
+        let kept: Vec<(&str, Option<Os>)> = steps
+            .iter()
+            .map(|step| (step.name.as_str(), step.os))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("cache", Some(Os::Macos)),
+                ("cache", Some(Os::Linux)),
+                ("other", None),
+                ("new", None)
+            ],
+            "both of the user's steps stay"
+        );
     }
 
     #[test]
@@ -612,6 +675,11 @@ mod tests {
                 "/home/someone/.local/share/opencode",
             ),
             ("$XDG_STATE_HOME/x", unset, "/home/someone/.local/state/x"),
+            (
+                "$GRADLE_USER_HOME/caches",
+                unset,
+                "/home/someone/.gradle/caches",
+            ),
             ("/abs/path", unset, "/abs/path"),
             ("$XDG_CACHE_HOMEX/y", unset, "$XDG_CACHE_HOMEX/y"),
         ];
@@ -639,6 +707,29 @@ mod tests {
     }
 
     #[test]
+    fn a_glob_escapes_the_folder_it_starts_with() {
+        let home = Path::new("/home/a[1]");
+        let var = |name: &str| (name == "XDG_CACHE_HOME").then(|| OsString::from("/home/a[1]/*/*"));
+        assert_eq!(
+            glob_with("$XDG_CACHE_HOME/node-gyp", home, var).unwrap(),
+            "/home/a[[]1[]]/[*]/[*]/node-gyp"
+        );
+        assert_eq!(
+            glob_with("~/.cache/*/x", home, var).unwrap(),
+            "/home/a[[]1[]]/.cache/*/x"
+        );
+        assert_eq!(glob_with("/abs/*", home, var).unwrap(), "/abs/*");
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        fs::create_dir_all(home.join("code/app/node-gyp")).unwrap();
+        let star = home.join("*/*");
+        let var = |name: &str| (name == "XDG_CACHE_HOME").then(|| star.clone().into_os_string());
+        let pattern = glob_with("$XDG_CACHE_HOME/node-gyp", &home, var).unwrap();
+        assert_eq!(glob::glob(&pattern).unwrap().count(), 0, "{pattern}");
+    }
+
+    #[test]
     fn user_file_follows_xdg() {
         let home = Path::new("/Users/someone");
         assert_eq!(
@@ -649,5 +740,12 @@ mod tests {
             user_file(home, Some(Path::new("/xdg"))),
             Path::new("/xdg/reclaim/steps.toml")
         );
+        for ignored in ["", "relative", "./x"] {
+            assert_eq!(
+                user_file(home, Some(Path::new(ignored))),
+                Path::new("/Users/someone/.config/reclaim/steps.toml"),
+                "{ignored:?}"
+            );
+        }
     }
 }

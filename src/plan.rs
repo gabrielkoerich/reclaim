@@ -13,7 +13,7 @@ use glob::MatchOptions;
 
 use crate::{
     cargo::{self, Sweep},
-    config::{Action, Age, Each, Step, expand},
+    config::{self, Action, Age, Each, Step, expand},
     guard::{Guard, Kind},
     rustup,
     size::{self, Size, Tally},
@@ -627,11 +627,10 @@ fn matches(patterns: &[String], home: &Path) -> Vec<PathBuf> {
         ..MatchOptions::default()
     };
     for pattern in patterns {
-        let expanded = expand(pattern, home);
-        let Some(expanded) = expanded.to_str() else {
+        let Some(expanded) = config::glob(pattern, home) else {
             continue;
         };
-        let Ok(paths) = glob::glob_with(expanded, options) else {
+        let Ok(paths) = glob::glob_with(&expanded, options) else {
             continue;
         };
         for path in paths.flatten() {
