@@ -1,22 +1,21 @@
 //! Finds and frees disk space on a developer machine.
 
 mod bin;
+mod cargo;
 mod config;
 mod guard;
 mod plan;
+mod rustup;
 mod secrets;
 mod size;
 mod ui;
+mod volume;
 mod worktrees;
 
 use std::{
     cmp::Reverse,
-    env,
-    ffi::CString,
-    fs,
+    env, fs,
     io::{self, IsTerminal},
-    mem::MaybeUninit,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
     thread,
@@ -36,7 +35,8 @@ use crate::{
 
 const USAGE: &str = "\
 usage: reclaim [-n | --yes] [--force] [--min SIZE] [--days N] [--empty-trash] [name ...]
-       reclaim du [-s] [path ...]
+       reclaim du [-s] [-a] [path ...]
+       reclaim why path
        reclaim --list
 
 Asks before each step. Files go to the Trash.
@@ -59,7 +59,10 @@ reclaim du lists what is in a folder, largest first, with three sizes:
   real   the same with blocks shared inside the entry counted once
   frees  what removing the entry gives back
   modified  the last day anything in the entry changed
-  -s     one line per path, not one per entry in it";
+  -s     one line per path, not one per entry in it
+  -a     list every entry, not one line for all that are under 1M
+
+reclaim why says whether a path may go to the Trash, and which steps would take it.";
 
 /// How many targets of one step are listed before the rest share a line.
 const LISTED_TARGETS: usize = 8;
@@ -88,12 +91,20 @@ enum Depth {
     Summary,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    /// Entries under a megabyte share one line.
+    Large,
+    All,
+}
+
 #[derive(Debug)]
 enum Request {
     Help,
     Version,
     List,
-    Du(Depth, Vec<PathBuf>),
+    Du(Depth, Rows, Vec<PathBuf>),
+    Why(PathBuf),
     Clean(Clean),
 }
 
@@ -121,6 +132,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
     let mut args = args.into_iter().peekable();
     if args.next_if(|arg| arg == "du").is_some() {
         return parse_du(args);
+    }
+    if args.next_if(|arg| arg == "why").is_some() {
+        let path = args.next().context("why needs a path")?;
+        return Ok(Request::Why(PathBuf::from(path)));
     }
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -157,11 +172,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
 
 fn parse_du(args: impl Iterator<Item = String>) -> Result<Request> {
     let mut depth = Depth::Entries;
+    let mut rows = Rows::Large;
     let mut paths: Vec<PathBuf> = Vec::new();
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Request::Help),
             "-s" => depth = Depth::Summary,
+            "-a" => rows = Rows::All,
             option if option.starts_with('-') => bail!("unknown option {option}"),
             _ => paths.push(PathBuf::from(arg)),
         }
@@ -169,7 +186,7 @@ fn parse_du(args: impl Iterator<Item = String>) -> Result<Request> {
     if paths.is_empty() {
         paths.push(PathBuf::from("."));
     }
-    Ok(Request::Du(depth, paths))
+    Ok(Request::Du(depth, rows, paths))
 }
 
 /// The steps to run: the named ones, or every step that is not opt-in.
@@ -200,29 +217,24 @@ fn select(steps: Vec<Step>, names: &[String]) -> Result<Vec<Step>> {
         .collect())
 }
 
-/// Bytes free for the user on the volume that holds `path`.
-#[cfg_attr(
-    not(target_os = "macos"),
-    expect(
-        clippy::useless_conversion,
-        reason = "the block count is 32 bits wide on macOS"
-    )
-)]
-fn free_bytes(path: &Path) -> Option<u64> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut volume = MaybeUninit::<libc::statvfs>::zeroed();
-    // SAFETY: the path is NUL terminated and `volume` is a live buffer of the right type
-    let status = unsafe { libc::statvfs(c_path.as_ptr(), volume.as_mut_ptr()) };
-    if status != 0 {
-        return None;
+/// What macOS holds on the volume and gives back on its own, which no step can free.
+fn say_held(home: &Path, paint: Paint) {
+    if let Some(purgeable) = volume::purgeable_bytes(home).filter(|bytes| *bytes > 0) {
+        ui::say(&paint.dim(&format!(
+            "{} more is purgeable, macOS frees it when the disk runs low",
+            Human(purgeable)
+        )));
     }
-    // SAFETY: statvfs returned 0, so it filled the buffer
-    let volume = unsafe { volume.assume_init() };
-    Some(u64::from(volume.f_bavail).saturating_mul(volume.f_frsize))
+    match volume::local_snapshots() {
+        0 => {}
+        count => ui::say(&paint.dim(&format!(
+            "{count} Time Machine local snapshots keep deleted files until macOS removes them"
+        ))),
+    }
 }
 
 fn free_text(home: &Path) -> String {
-    free_bytes(home).map_or_else(|| "unknown".to_owned(), |bytes| Human(bytes).to_string())
+    volume::free_bytes(home).map_or_else(|| "unknown".to_owned(), |bytes| Human(bytes).to_string())
 }
 
 struct Session {
@@ -290,8 +302,14 @@ impl Session {
             .take(LISTED_TARGETS)
             .collect();
         for target in &listed {
+            let parts = match target.parts.len() {
+                0 => String::new(),
+                count => self
+                    .paint
+                    .dim(&format!(" ({count} items no recent build used)")),
+            };
             ui::say(&format!(
-                "      {}  {}",
+                "      {}  {}{parts}",
                 self.paint.size(target.size),
                 ui::short(&target.path, self.guard.home())
             ));
@@ -345,6 +363,48 @@ impl Session {
         false
     }
 
+    /// Lists the targets, asks, and moves them to the Trash.
+    fn run_trash(&self, step: &Step, targets: &[Target]) {
+        self.describe_targets(targets);
+        // Only a forced plan has these, and the user must see what the force takes
+        for target in targets.iter().filter(|target| target.secret.is_some()) {
+            let place = ui::short(&target.path, self.guard.home());
+            let warning = self.paint.red("holds a key or secret");
+            ui::say(&format!("      {place} {warning}"));
+        }
+        let total = targets.iter().map(|target| target.size).sum();
+        let place = match targets {
+            [only] if only.parts.is_empty() => ui::short(&only.path, self.guard.home()),
+            [only] => format!(
+                "{} items no recent build used in {}",
+                only.parts.len(),
+                ui::short(&only.path, self.guard.home())
+            ),
+            many => format!("{} items", many.len()),
+        };
+        let what = format!(
+            "trash {} {}: {place}",
+            self.paint.size(total),
+            self.paint.bold(&step.name)
+        );
+        if self.go(step, &what) {
+            let mut paths: Vec<&Path> = Vec::new();
+            for target in targets {
+                // A build that started after the plan may use what the plan took
+                let is_building =
+                    cargo::is_target(&target.path) && cargo::is_building(&target.path);
+                if is_building {
+                    self.kept(&target.path, "a build is running in it");
+                } else if target.parts.is_empty() {
+                    paths.push(&target.path);
+                } else {
+                    paths.extend(target.parts.iter().map(|part| &**part));
+                }
+            }
+            self.trash(&step.name, &paths, Kind::Files);
+        }
+    }
+
     fn run(&self, plan: &Plan) {
         let step = &plan.step;
         self.describe_kept(step, &plan.kept);
@@ -367,29 +427,7 @@ impl Session {
                     run_command(command, self.paint);
                 }
             }
-            Work::Trash(targets) => {
-                self.describe_targets(targets);
-                // Only a forced plan has these, and the user must see what the force takes
-                for target in targets.iter().filter(|target| target.secret.is_some()) {
-                    let place = ui::short(&target.path, self.guard.home());
-                    let warning = self.paint.red("holds a key or secret");
-                    ui::say(&format!("      {place} {warning}"));
-                }
-                let total = targets.iter().map(|target| target.size).sum();
-                let place = match targets.as_slice() {
-                    [only] => ui::short(&only.path, self.guard.home()),
-                    many => format!("{} items", many.len()),
-                };
-                let what = format!(
-                    "trash {} {}: {place}",
-                    self.paint.size(total),
-                    self.paint.bold(&step.name)
-                );
-                if self.go(step, &what) {
-                    let paths: Vec<&Path> = targets.iter().map(|target| &*target.path).collect();
-                    self.trash(&step.name, &paths, Kind::Files);
-                }
-            }
+            Work::Trash(targets) => self.run_trash(step, targets),
             Work::Worktrees(worktrees) => {
                 for (worktree, size) in worktrees {
                     let landed = match worktree.landed {
@@ -502,7 +540,7 @@ fn list(steps: &[Step], guard: &Guard, paint: Paint) {
 }
 
 /// Lists the paths, or what is in them, largest first by what removing each one frees.
-fn du(depth: Depth, paths: &[PathBuf], home: &Path, paint: Paint) {
+fn du(depth: Depth, shown: Rows, paths: &[PathBuf], home: &Path, paint: Paint) {
     let mut rows: Vec<(String, Size, Option<SystemTime>)> = Vec::new();
     let mut total = Tally::default();
     let mut listed: Vec<PathBuf> = Vec::new();
@@ -560,11 +598,55 @@ fn du(depth: Depth, paths: &[PathBuf], home: &Path, paint: Paint) {
         let modified = paint.dim(&format!("{:<10}", ui::date(modified)));
         ui::say(&format!("{allocated} {unique} {frees}  {modified}  {name}"));
     };
+    let is_small = |size: &Size| shown == Rows::Large && size.allocated < LISTED_MIN_BYTES;
+    let small: Vec<&(String, Size, Option<SystemTime>)> =
+        rows.iter().filter(|(_, size, _)| is_small(size)).collect();
+    // One small entry reads better as itself
+    let is_folded = small.len() > 1;
     for (name, size, modified) in &rows {
-        line(name, *size, *modified);
+        if !(is_folded && is_small(size)) {
+            line(name, *size, *modified);
+        }
+    }
+    if is_folded {
+        let name = paint.dim(&format!("{} entries under 1M, -a lists them", small.len()));
+        let size = small.iter().map(|(_, size, _)| *size).sum();
+        let modified = small.iter().filter_map(|(_, _, modified)| *modified).max();
+        line(&name, size, modified);
     }
     if rows.len() > 1 {
         line(&paint.bold("total"), total.size(), total.newest());
+    }
+    ui::say(&paint.dim(&format!("free space: {}", free_text(home))));
+    say_held(home, paint);
+}
+
+/// Says what the guard and each step make of one path.
+fn why(path: &Path, steps: &[Step], guard: &Guard, paint: Paint) {
+    // Made absolute without resolving it: a symlink is judged as the link it is
+    let path = match env::current_dir() {
+        Ok(here) if path.is_relative() => here.join(path),
+        _ => path.to_path_buf(),
+    };
+    if fs::symlink_metadata(&path).is_err() {
+        ui::say(&format!("{}: no such file or folder", path.display()));
+        return;
+    }
+    let size = paint.size(size::measure(&path));
+    ui::say(&format!("{size}  {}", ui::short(&path, guard.home())));
+    match guard.refusal(&path, Kind::Files) {
+        Some(reason) => ui::say(&format!("  {} {reason}", paint.red("stays:"))),
+        None => ui::say(&format!("  {} no rule protects it", paint.green("may go:"))),
+    }
+    let mut claimed = false;
+    for step in steps {
+        if let Some(how) = plan::claims(step, &path, guard.home()) {
+            claimed = true;
+            ui::say(&format!("  {} {how}", paint.bold(&step.name)));
+        }
+    }
+    if !claimed {
+        ui::say(&paint.dim("  no step with paths or cargo_targets reaches it"));
     }
 }
 
@@ -572,8 +654,13 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     let mut steps = select(steps, &request.names)?;
     if let Some(days) = request.days {
         for step in &mut steps {
-            if let Action::Trash { age: Some(age), .. } = &mut step.action {
-                age.days = days;
+            match &mut step.action {
+                Action::Trash { age: Some(age), .. } => age.days = days,
+                Action::Cargo { days: age, .. } => *age = days,
+                Action::Trash { age: None, .. }
+                | Action::Run(_)
+                | Action::Worktrees { .. }
+                | Action::Toolchains { .. } => {}
             }
         }
     }
@@ -640,6 +727,7 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
             ui::say("Empty the Trash to release what was moved there, or pass --empty-trash.");
         }
     }
+    say_held(home, paint);
     Ok(())
 }
 
@@ -661,7 +749,7 @@ fn run() -> Result<()> {
             ui::say(concat!("reclaim ", env!("CARGO_PKG_VERSION")));
             return Ok(());
         }
-        Request::List | Request::Du(..) | Request::Clean(_) => {}
+        Request::List | Request::Du(..) | Request::Why(_) | Request::Clean(_) => {}
     }
 
     // SAFETY: geteuid has no preconditions and cannot fail
@@ -691,7 +779,8 @@ fn run() -> Result<()> {
     match request {
         Request::Help | Request::Version => {}
         Request::List => list(&config.steps, &guard, paint),
-        Request::Du(depth, paths) => du(depth, &paths, guard.home(), paint),
+        Request::Du(depth, rows, paths) => du(depth, rows, &paths, guard.home(), paint),
+        Request::Why(path) => why(&path, &config.steps, &guard, paint),
         Request::Clean(request) => {
             let session = Session {
                 mode: request.mode,
@@ -765,6 +854,20 @@ mod tests {
         assert!(parse_args(args("--bogus")).is_err());
         assert!(parse_args(args("--min")).is_err());
         assert!(parse_args(args("--min big")).is_err());
+    }
+
+    #[test]
+    fn du_and_why_take_their_own_arguments() {
+        let Request::Du(depth, rows, paths) = parse_args(args("du -s -a x y")).unwrap() else {
+            panic!("expected a du request");
+        };
+        assert_eq!((depth, rows), (Depth::Summary, Rows::All));
+        assert_eq!(paths, [PathBuf::from("x"), PathBuf::from("y")]);
+        let Request::Why(path) = parse_args(args("why x")).unwrap() else {
+            panic!("expected a why request");
+        };
+        assert_eq!(path, PathBuf::from("x"));
+        assert!(parse_args(args("why")).is_err(), "why needs a path");
     }
 
     #[test]

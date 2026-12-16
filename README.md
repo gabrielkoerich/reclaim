@@ -37,22 +37,46 @@ Files go to the Trash. Add `--empty-trash` to empty it at the end. The largest s
 
 The built-in steps cover:
 
-- package manager caches: Homebrew, uv, npm, bun, go, pip
-- cargo `target` folders of projects not built for two weeks
+- package manager caches: Homebrew, uv, npm, bun, go, pip, pnpm
+- cargo build output that no build of the last two weeks used, see [Cargo build output](#cargo-build-output)
+- rustup toolchains that no `rust-toolchain` file pins
 - git worktrees whose branch is merged or squashed
 - a fixed list of developer tool folders in `~/Library/Caches`, and the caches of Brave, Chrome and Telegram while the app is closed
-- Docker's build cache and unavailable simulators
-- sessions older than 30 days of Claude Code, Codex, opencode and Grok
+- Docker's build cache, unavailable simulators, and Xcode's DerivedData and device support files
+- sessions older than 30 days of Claude Code, Codex, opencode and Grok, and the scratch folders of Claude Code background jobs after three days
+
+Two steps run only when you name them: `hf-cache` takes Hugging Face models downloaded over a month ago, and `simulator-data` erases every simulator.
 
 Apple's own caches, such as CloudKit, are never touched. More than 50 files from one step go to the Trash as one folder that keeps their layout.
 
 A size such as `18.2G (frees 3.1G)` means clones elsewhere keep the other 15.1 GB.
+
+After the steps, reclaim prints the free space, how much more macOS can purge by itself, and how many Time Machine local snapshots still hold deleted files.
+
+## Cargo build output
+
+Cargo never deletes from a `target` folder. Every change of features, flags, toolchain or dependency version adds a new copy of each crate it touches, and the old copy stays. A folder shared by many worktrees grows fastest.
+
+The `rust-target` step reads the fingerprints cargo keeps for each compiled unit. A unit stays when a build of the last two weeks compiled it, or when such a unit was compiled with it. The rest goes, with the incremental cache of every crate that was not compiled in that time. A folder where no build ran in two weeks goes whole.
+
+```
+36.7G (frees 26.0G)  ~/.worktrees/orch/.git-cow/orch/target (27131 items no recent build used)
+```
+
+- It reads both layouts: `.fingerprint` with `deps`, and the newer `build/<crate>/<hash>`.
+- It skips a folder while cargo holds its lock, and checks again right before the move.
+- It finds target folders by cargo's `CACHEDIR.TAG`, up to six levels under your code folders and `~/.worktrees`.
+- The final binaries in `target/debug` and `target/release` stay unless the whole folder goes.
+
+Cargo touches nothing when it reuses a unit, so reclaim cannot see a build that compiled nothing. A project you only run and never change loses its output after two weeks and builds once from scratch. The alternative, an age per file, would take the dependencies every build still links.
 
 ## Measure
 
 ```sh
 reclaim du ~/.worktrees     # what is in a folder, largest first
 reclaim du -s a b           # one line per path
+reclaim du -a ~             # every entry, also the ones under 1M
+reclaim why ~/some/path     # may it go, and which steps would take it
 ```
 
 ```
@@ -93,10 +117,16 @@ A step does one of three things:
 | `paths` | Moves what the globs match to the Trash |
 | `run` | Runs a shell command |
 | `worktrees` | Trashes git worktrees whose branch is merged or squashed |
+| `cargo_targets` | Trashes cargo build output no build since `older_than_days` used |
+| `rust_toolchains` | Trashes rustup toolchains that no `rust-toolchain` file under the folders pins |
 
 The `worktrees` step keeps a worktree that has uncommitted or untracked files, is locked, or is detached. It keeps the branch too.
 
 With `older_than_days`, a folder counts as old only when nothing inside it changed since then.
+
+The `rust_toolchains` step keeps the default toolchain, the ones set with `rustup override`, and linked toolchains.
+
+An entry of `protect` can be a glob, such as `~/work/*/data`. It protects the folders it matches when reclaim starts.
 
 ## How the sizes work
 
@@ -107,6 +137,8 @@ reclaim reads the clone id and the clone count of each file from APFS. Clones of
 - A Time Machine local snapshot holds freed space until it expires. `frees` does not subtract that.
 - A clone that was edited after cloning counts only its own blocks, so `frees` can be lower than the truth.
 - Large folders are slow: ten million files take minutes.
+- An iCloud folder that is not downloaded counts as empty. Listing one would make macOS download it.
+- A toolchain you only use as `cargo +name` has no pin file, so `rustup-toolchains` offers it.
 
 ## Safety
 

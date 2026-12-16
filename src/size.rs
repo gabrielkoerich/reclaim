@@ -12,7 +12,11 @@ use std::{
     time::SystemTime,
 };
 #[cfg(target_os = "macos")]
-use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+use std::{
+    ffi::CString,
+    mem::MaybeUninit,
+    os::{macos::fs::MetadataExt as _, unix::ffi::OsStrExt},
+};
 
 use crate::secrets;
 
@@ -136,7 +140,7 @@ impl Tally {
         };
         let mut tally = Self::default();
         tally.add(path, &metadata);
-        if metadata.is_dir() {
+        if metadata.is_dir() && !is_dataless(&metadata) {
             tally.merge(walk(path));
         }
         tally
@@ -281,7 +285,10 @@ fn walker(queue: &Mutex<Queue>, wake: &Condvar, hard_links: &Mutex<HashSet<(u64,
             let path = entry.path();
             if metadata.is_dir() {
                 tally.add(&path, &metadata);
-                found.push(path);
+                if !is_dataless(&metadata) {
+                    found.push(path);
+                }
+
                 continue;
             }
             let repeated = metadata.nlink() > 1
@@ -374,6 +381,20 @@ fn cloned(path: &Path) -> Option<Cloned> {
 #[cfg(not(target_os = "macos"))]
 fn cloned(_path: &Path) -> Option<Cloned> {
     None
+}
+
+/// An evicted iCloud folder holds no blocks, and listing it blocks until macOS downloads it.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_dataless(metadata: &fs::Metadata) -> bool {
+    /// Missing from the libc crate, from `sys/stat.h`.
+    const SF_DATALESS: u32 = 0x4000_0000;
+
+    metadata.st_flags() & SF_DATALESS != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_dataless(_metadata: &fs::Metadata) -> bool {
+    false
 }
 
 #[cfg(test)]

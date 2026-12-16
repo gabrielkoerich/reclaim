@@ -10,6 +10,11 @@
 #   worktrees  folders to look for git repositories in, up to three levels down. Worktrees on
 #              a branch that is merged or squashed into the default branch go to the Trash,
 #              unless they have changes, are locked or are detached. The branch stays.
+#   cargo_targets  folders to look for cargo target folders in, up to six levels down. With
+#              older_than_days, the build output no build since then compiled or depends on goes to
+#              the Trash. A target folder where a build is running stays.
+#   rust_toolchains  folders to look for rust-toolchain files in. The toolchains of rustup that
+#              none of them pins go to the Trash, except the default and the linked ones.
 #   needs            a program that must be on PATH
 #   check            a shell command that must succeed, asked again right before the step runs
 #   skipped          what to say when the check fails, without it the step is dropped silently
@@ -56,6 +61,12 @@ name = "pip"
 group = "caches"
 needs = "pip3"
 run = "pip3 cache purge"
+
+[[step]]
+name = "pnpm"
+group = "caches"
+needs = "pnpm"
+run = "pnpm store prune"
 
 # Downloads that tools fetch again when they need them
 
@@ -138,6 +149,35 @@ needs = "xcrun"
 check = "xcrun simctl list devices unavailable | grep -q '('"
 run = "xcrun simctl delete unavailable"
 
+[[step]]
+name = "xcode-derived-data"
+group = "xcode"
+check = "pgrep -x Xcode; [ $? -eq 1 ]"
+skipped = "Xcode is open"
+paths = ["~/Library/Developer/Xcode/DerivedData/*"]
+older_than_days = 14
+note = "build output and indexes of projects Xcode has not built lately"
+
+[[step]]
+name = "xcode-device-support"
+group = "xcode"
+paths = [
+    "~/Library/Developer/Xcode/iOS DeviceSupport/*",
+    "~/Library/Developer/Xcode/watchOS DeviceSupport/*",
+    "~/Library/Developer/Xcode/tvOS DeviceSupport/*",
+]
+older_than_days = 60
+note = "debug symbols of device OS versions, Xcode copies them again when the device connects"
+
+# No group, so that naming xcode does not erase the simulators
+
+[[step]]
+name = "simulator-data"
+needs = "xcrun"
+consent = "opt-in"
+run = "xcrun simctl shutdown all && xcrun simctl erase all"
+note = "the apps and data in every simulator, the devices stay"
+
 # Containers
 
 [[step]]
@@ -148,27 +188,48 @@ check = "docker info"
 run = "docker builder prune -f && docker image prune -f"
 note = "the build cache and dangling images, containers and volumes stay"
 
-# Build output of projects nobody touched for two weeks, up to three levels under a code folder.
-# Cargo writes CACHEDIR.TAG into every target folder, so a source folder named target stays.
+# Build output of cargo, in every target folder up to six levels under a code folder. A unit is one
+# crate compiled with one set of features and flags, and cargo keeps every one it ever built. What
+# no build of the last two weeks compiled or depends on goes, and so does the incremental cache of a
+# crate that was not compiled since. A folder where no build ran in that time goes whole. Cargo
+# names itself in the CACHEDIR.TAG of a target folder, so a source folder named target stays.
 
 [[step]]
 name = "rust-target"
 group = "builds"
-has = "CACHEDIR.TAG"
 older_than_days = 14
-note = "cargo build output of projects not built lately, the next build starts from scratch"
-paths = [
-    "~/Projects/*/target", "~/Projects/*/*/target", "~/Projects/*/*/*/target",
-    "~/projects/*/target", "~/projects/*/*/target", "~/projects/*/*/*/target",
-    "~/Code/*/target", "~/Code/*/*/target", "~/Code/*/*/*/target",
-    "~/code/*/target", "~/code/*/*/target", "~/code/*/*/*/target",
-    "~/src/*/target", "~/src/*/*/target", "~/src/*/*/*/target",
-    "~/dev/*/target", "~/dev/*/*/target", "~/dev/*/*/*/target",
-    "~/Developer/*/target", "~/Developer/*/*/target", "~/Developer/*/*/*/target",
-    "~/work/*/target", "~/work/*/*/target", "~/work/*/*/*/target",
-    "~/repos/*/target", "~/repos/*/*/target", "~/repos/*/*/*/target",
-    "~/git/*/target", "~/git/*/*/target", "~/git/*/*/*/target",
+note = "cargo build output no recent build used, a later build makes it again"
+cargo_targets = [
+    "~/Projects", "~/projects", "~/Code", "~/code", "~/src", "~/dev", "~/Developer", "~/work",
+    "~/repos", "~/git", "~/.worktrees",
 ]
+
+# Toolchains pile up as projects move their pin. One stays when it is the default, when rustup
+# override sets it for a folder, when it is linked, or when a rust-toolchain file up to six levels
+# under a code folder names its channel.
+
+[[step]]
+name = "rustup-toolchains"
+group = "builds"
+consent = "always-ask"
+note = "toolchains no rust-toolchain file pins, rustup installs one again when a project asks for it"
+rust_toolchains = [
+    "~/Projects", "~/projects", "~/Code", "~/code", "~/src", "~/dev", "~/Developer", "~/work",
+    "~/repos", "~/git", "~/.worktrees",
+]
+
+# Models
+#
+# The hub cache has no record of when a model was last loaded, so the age is the day its files
+# were downloaded. That is why the step runs only when named.
+
+[[step]]
+name = "hf-cache"
+group = "models"
+consent = "opt-in"
+paths = ["~/.cache/huggingface/hub/models--*", "~/.cache/huggingface/hub/datasets--*"]
+older_than_days = 30
+note = "models and datasets downloaded over a month ago, each downloads again when loaded"
 
 # Git
 
@@ -194,6 +255,16 @@ group = "agents"
 consent = "always-ask"
 paths = ["~/.claude/jobs/*"]
 older_than_days = 30
+
+# The scratch folder of a background job. The job itself stays for claude-jobs.
+
+[[step]]
+name = "claude-job-tmp"
+group = "agents"
+consent = "always-ask"
+paths = ["~/.claude/jobs/*/tmp"]
+older_than_days = 3
+note = "scratch files of background jobs that have been quiet for three days"
 
 [[step]]
 name = "codex-sessions"

@@ -43,6 +43,11 @@ pub(crate) enum Action {
     },
     /// Moves git worktrees whose branch has landed to the Trash, in repositories under the roots.
     Worktrees { roots: Vec<String> },
+    /// Moves cargo build output that no build of the last `days` used to the Trash, in the
+    /// target folders under the roots.
+    Cargo { roots: Vec<String>, days: u64 },
+    /// Moves the toolchains of rustup that nothing under the roots pins to the Trash.
+    Toolchains { roots: Vec<String> },
 }
 
 /// Keeps a step to what was last modified more than `days` ago.
@@ -108,6 +113,10 @@ struct RawStep {
     paths: Vec<String>,
     #[serde(default)]
     worktrees: Vec<String>,
+    #[serde(default)]
+    cargo_targets: Vec<String>,
+    #[serde(default)]
+    rust_toolchains: Vec<String>,
     older_than_days: Option<u64>,
     #[serde(default)]
     each: Each,
@@ -121,32 +130,52 @@ impl TryFrom<RawStep> for Step {
     type Error = anyhow::Error;
 
     fn try_from(raw: RawStep) -> Result<Self> {
-        let has_age = raw.older_than_days.is_some();
         if raw.has.is_some() && raw.paths.is_empty() {
             bail!("step {}: has needs paths", raw.name);
         }
         if raw.skipped.is_some() && raw.check.is_none() {
             bail!("step {}: skipped needs check", raw.name);
         }
-        let action = match (raw.run, raw.paths.is_empty(), raw.worktrees.is_empty()) {
-            (Some(command), true, true) if !has_age => Action::Run(command),
-            (None, true, false) if !has_age => Action::Worktrees {
-                roots: raw.worktrees,
-            },
-            (None, false, true) => Action::Trash {
+        let kinds = [
+            raw.run.is_some(),
+            !raw.paths.is_empty(),
+            !raw.worktrees.is_empty(),
+            !raw.cargo_targets.is_empty(),
+            !raw.rust_toolchains.is_empty(),
+        ];
+        let action = match (kinds, raw.run, raw.older_than_days) {
+            ([true, false, false, false, false], Some(command), None) => Action::Run(command),
+            ([false, true, false, false, false], _, days) => Action::Trash {
                 patterns: raw.paths,
-                age: raw.older_than_days.map(|days| Age {
+                age: days.map(|days| Age {
                     days,
                     each: raw.each,
                 }),
                 marker: raw.has,
             },
-            (None, true, true) => bail!("step {}: set run, paths or worktrees", raw.name),
-            (Some(_), true, true) | (None, true, false) => {
-                bail!("step {}: older_than_days needs paths", raw.name)
+            ([false, false, true, false, false], _, None) => Action::Worktrees {
+                roots: raw.worktrees,
+            },
+            ([false, false, false, true, false], _, Some(days)) => Action::Cargo {
+                roots: raw.cargo_targets,
+                days,
+            },
+            ([false, false, false, true, false], _, None) => {
+                bail!("step {}: cargo_targets needs older_than_days", raw.name)
             }
+            ([false, false, false, false, true], _, None) => Action::Toolchains {
+                roots: raw.rust_toolchains,
+            },
+            ([false, false, false, false, false], ..) => bail!(
+                "step {}: set run, paths, worktrees, cargo_targets or rust_toolchains",
+                raw.name
+            ),
+            (kinds, ..) if kinds.iter().filter(|set| **set).count() == 1 => bail!(
+                "step {}: older_than_days needs paths or cargo_targets",
+                raw.name
+            ),
             _ => bail!(
-                "step {}: set only one of run, paths and worktrees",
+                "step {}: set only one of run, paths, worktrees, cargo_targets and rust_toolchains",
                 raw.name
             ),
         };
@@ -321,6 +350,22 @@ mod tests {
             merge(roots, None).unwrap().steps[0].action,
             Action::Worktrees {
                 roots: vec!["~/code".to_owned()]
+            }
+        );
+    }
+
+    #[test]
+    fn cargo_targets_need_an_age_and_nothing_else() {
+        let step = "[[step]]\nname = \"x\"\ncargo_targets = [\"~/code\"]\n";
+        assert!(merge(step, None).is_err(), "an age is required");
+        let both = format!("{step}older_than_days = 7\npaths = [\"~/x\"]\n");
+        assert!(merge(&both, None).is_err(), "one kind of step only");
+        let aged = format!("{step}older_than_days = 7\n");
+        assert_eq!(
+            merge(&aged, None).unwrap().steps[0].action,
+            Action::Cargo {
+                roots: vec!["~/code".to_owned()],
+                days: 7
             }
         );
     }

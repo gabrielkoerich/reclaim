@@ -12,8 +12,10 @@ use std::{
 use glob::MatchOptions;
 
 use crate::{
+    cargo::{self, Sweep},
     config::{Action, Age, Each, Step},
     guard::{Guard, Kind},
+    rustup,
     size::{self, Size, Tally},
     worktrees::{self, Caution, Worktree},
 };
@@ -34,6 +36,8 @@ pub(crate) struct Target {
     pub(crate) size: Size,
     /// A key or secret in it. Such a target is planned only with [`Care::Force`].
     pub(crate) secret: Option<PathBuf>,
+    /// What goes when only some of what is in `path` does. Empty when all of `path` goes.
+    pub(crate) parts: Vec<PathBuf>,
 }
 
 /// Something a step matched and left alone, with the reason.
@@ -85,7 +89,10 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
         // Said only when the step had something to take, an app that is not installed is no news
         let had_work = match &step.action {
             Action::Trash { patterns, .. } => !matches(patterns, home).is_empty(),
-            Action::Run(_) | Action::Worktrees { .. } => true,
+            Action::Run(_)
+            | Action::Worktrees { .. }
+            | Action::Cargo { .. }
+            | Action::Toolchains { .. } => true,
         };
         let reason = step.skipped.clone().filter(|_| had_work)?;
         return Some(Plan {
@@ -109,6 +116,13 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
             plan_trash(trash_targets(found, *age, now), guard, care)
         }
         Action::Worktrees { roots } => plan_worktrees(roots, guard, care),
+        Action::Cargo { roots, days } => plan_cargo(roots, *days, now, guard, care),
+        Action::Toolchains { roots } => {
+            let rustup_home =
+                env::var_os("RUSTUP_HOME").map_or_else(|| home.join(".rustup"), PathBuf::from);
+            let unused = rustup::unused(&rustup_home, &resolve(roots, home));
+            plan_trash(trash_targets(unused, None, now), guard, care)
+        }
     };
     if work == Work::Nothing && kept.is_empty() {
         return None;
@@ -118,6 +132,35 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
         work,
         kept,
     })
+}
+
+/// How the step would reach `path`, or `None` when it would not. A command and a worktree
+/// step cannot say ahead what they touch, so they never claim a path.
+pub(crate) fn claims(step: &Step, path: &Path, home: &Path) -> Option<String> {
+    match &step.action {
+        Action::Run(_) | Action::Worktrees { .. } | Action::Toolchains { .. } => None,
+        Action::Trash { patterns, age, .. } => {
+            let matched = matches(patterns, home)
+                .into_iter()
+                .find(|matched| path.starts_with(matched))?;
+            let whole = if matched == path {
+                ""
+            } else {
+                "a folder that holds it, "
+            };
+            let aged = age.map_or_else(String::new, |age| {
+                format!(" once it is {} days old", age.days)
+            });
+            Some(format!("{whole}matched by its paths{aged}"))
+        }
+        Action::Cargo { roots, days } => {
+            let roots = resolve(roots, home);
+            path.ancestors()
+                .find(|folder| cargo::is_target(folder))
+                .filter(|target| roots.iter().any(|root| target.starts_with(root)))
+                .map(|_| format!("cargo build output, what no build of the last {days} days used"))
+        }
+    }
 }
 
 /// Whether the check of the step succeeds, or it has none. Asked again right before the step runs.
@@ -173,14 +216,7 @@ fn plan_trash(mut targets: Vec<Target>, guard: &Guard, care: Care) -> (Work, Vec
 
 /// The landed worktrees under the roots that may go, and the ones that stay with the reason.
 fn plan_worktrees(roots: &[String], guard: &Guard, care: Care) -> (Work, Vec<Kept>) {
-    // Resolved, since ~/Projects and ~/projects are one folder on a case-insensitive volume
-    let mut roots: Vec<PathBuf> = roots
-        .iter()
-        .filter_map(|root| expand(root, guard.home()).canonicalize().ok())
-        .collect();
-    roots.sort();
-    roots.dedup();
-
+    let roots = resolve(roots, guard.home());
     let mut kept: Vec<Kept> = Vec::new();
     let mut found: Vec<(Worktree, Size)> = Vec::new();
     for worktree in worktrees::landed(&roots) {
@@ -218,16 +254,86 @@ fn plan_worktrees(roots: &[String], guard: &Guard, care: Care) -> (Work, Vec<Kep
     (work, kept)
 }
 
+/// What no build since the cutoff used in each target folder under the roots. A folder with no
+/// layout cargo is known to write goes whole, only when it is named `target` and nothing in it
+/// changed since then.
+fn plan_cargo(
+    roots: &[String],
+    days: u64,
+    now: SystemTime,
+    guard: &Guard,
+    care: Care,
+) -> (Work, Vec<Kept>) {
+    let cutoff = cutoff(days, now);
+    let mut building: Vec<Kept> = Vec::new();
+    let mut targets: Vec<Target> = Vec::new();
+    for folder in cargo::targets(&resolve(roots, guard.home())) {
+        let parts = match cargo::sweep(&folder, cutoff) {
+            Sweep::Building => {
+                building.push(Kept {
+                    path: folder,
+                    why: "a build is running in it".to_owned(),
+                });
+                continue;
+            }
+            Sweep::Parts(parts) if parts.is_empty() => continue,
+            Sweep::Parts(parts) => parts,
+            Sweep::Whole => Vec::new(),
+            Sweep::Unknown => {
+                let is_old = folder.ends_with("target")
+                    && Tally::of(&folder)
+                        .newest()
+                        .is_some_and(|newest| newest < cutoff);
+                if !is_old {
+                    continue;
+                }
+                Vec::new()
+            }
+        };
+        let mut tally = Tally::default();
+        if parts.is_empty() {
+            tally.merge(Tally::of(&folder));
+        }
+        for part in &parts {
+            tally.merge(Tally::of(part));
+        }
+        targets.push(Target {
+            size: tally.size(),
+            secret: tally.secret().map(Path::to_path_buf),
+            path: folder,
+            parts,
+        });
+    }
+    let (work, mut kept) = plan_trash(targets, guard, care);
+    kept.append(&mut building);
+    (work, kept)
+}
+
+/// The roots as real folders, each once: ~/Projects and ~/projects are one folder on a
+/// case-insensitive volume.
+fn resolve(roots: &[String], home: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|root| expand(root, home).canonicalize().ok())
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn cutoff(days: u64, now: SystemTime) -> SystemTime {
+    now.checked_sub(Duration::from_secs(days * SECONDS_PER_DAY))
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
 /// The matches as targets with their sizes, cut down by the age when the step has one.
 fn trash_targets(found: Vec<PathBuf>, age: Option<Age>, now: SystemTime) -> Vec<Target> {
-    let cutoff = age.map(|age| {
-        now.checked_sub(Duration::from_secs(age.days * SECONDS_PER_DAY))
-            .unwrap_or(SystemTime::UNIX_EPOCH)
-    });
+    let cutoff = age.map(|age| cutoff(age.days, now));
     let target = |path: PathBuf, tally: &Tally| Target {
         size: tally.size(),
         secret: tally.secret().map(Path::to_path_buf),
         path,
+        parts: Vec::new(),
     };
     let mut targets: Vec<Target> = Vec::new();
     for path in found {
@@ -498,6 +604,97 @@ mod tests {
     }
 
     #[test]
+    fn a_cargo_step_takes_parts_of_a_live_folder_and_an_unreadable_one_only_as_target() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let now = SystemTime::now();
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n";
+        let unit = |folder: &str, hash: &str, days_old: u32| {
+            let fingerprint = home.join(folder).join("debug/.fingerprint").join(hash);
+            write(&fingerprint.join("lib-x.json"), days_old, now);
+            fs::write(fingerprint.join("lib-x.json"), "{\"deps\":[]}").unwrap();
+            fs::write(fingerprint.join("lib-x"), "").unwrap();
+            for name in ["lib-x.json", "lib-x"] {
+                File::options()
+                    .write(true)
+                    .open(fingerprint.join(name))
+                    .unwrap()
+                    .set_modified(now - DAY * days_old)
+                    .unwrap();
+            }
+        };
+        for folder in [
+            "code/live/target",
+            "code/odd/build-out",
+            "code/plain/target",
+        ] {
+            write(&home.join(folder).join("CACHEDIR.TAG"), 40, now);
+            fs::write(home.join(folder).join("CACHEDIR.TAG"), tag).unwrap();
+        }
+        write(&home.join("code/live/target/debug/.cargo-lock"), 40, now);
+        unit("code/live/target", "new-aaaaaaaaaaaaaaaa", 0);
+        unit("code/live/target", "old-bbbbbbbbbbbbbbbb", 40);
+        // No profile folder in these two, so only their age can say anything
+        for folder in ["code/odd/build-out", "code/plain/target"] {
+            write(&home.join(folder).join("blob"), 40, now);
+            for path in [home.join(folder).join("CACHEDIR.TAG"), home.join(folder)] {
+                File::open(path)
+                    .unwrap()
+                    .set_modified(now - DAY * 40)
+                    .unwrap();
+            }
+        }
+
+        let mut step = trash_step(&[], None);
+        step.action = Action::Cargo {
+            roots: vec!["~/code".to_owned()],
+            days: 14,
+        };
+        let plan = plan(&step, &guard(&home), now, Care::Careful).unwrap();
+        let Work::Trash(targets) = &plan.work else {
+            panic!("expected a trash plan");
+        };
+        let mut found: Vec<(&Path, &[PathBuf])> = targets
+            .iter()
+            .map(|target| (&*target.path, &*target.parts))
+            .collect();
+        found.sort();
+        let old = home.join("code/live/target/debug/.fingerprint/old-bbbbbbbbbbbbbbbb");
+        assert_eq!(
+            found,
+            [
+                (&*home.join("code/live/target"), &[old][..]),
+                (&*home.join("code/plain/target"), &[][..]),
+            ],
+            "a folder cargo tagged under another name stays when its layout is not known"
+        );
+    }
+
+    #[test]
+    fn a_step_claims_what_its_paths_match_and_what_is_inside() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let now = SystemTime::now();
+        write(&home.join(".cache/tool/deep/blob"), 0, now);
+        write(&home.join(".cache/other/blob"), 0, now);
+        let age = Age {
+            days: 30,
+            each: Each::Entry,
+        };
+        let step = trash_step(&["~/.cache/tool"], Some(age));
+
+        assert_eq!(
+            claims(&step, &home.join(".cache/tool"), &home).as_deref(),
+            Some("matched by its paths once it is 30 days old")
+        );
+        assert_eq!(
+            claims(&step, &home.join(".cache/tool/deep/blob"), &home).as_deref(),
+            Some("a folder that holds it, matched by its paths once it is 30 days old")
+        );
+        assert_eq!(claims(&step, &home.join(".cache/other"), &home), None);
+    }
+
+    #[test]
     fn force_never_lifts_a_refusal_of_the_guard() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
@@ -668,12 +865,13 @@ mod tests {
         step.check = Some(check("no-such-process-reclaim-test"));
         assert!(passes_check(&step), "nothing by that name runs");
 
-        // The shell that runs the check is itself a process named sh
-        step.check = Some(check("sh"));
-        assert!(
-            !passes_check(&step),
-            "a running process must fail the check"
-        );
+        // pgrep leaves its own ancestors out, so the test starts a process of its own to find
+        let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+        step.check = Some(check("sleep"));
+        let passed = passes_check(&step);
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert!(!passed, "a running process must fail the check");
 
         step.check = Some("no-such-pgrep-reclaim-test -x x; [ $? -eq 1 ]".to_owned());
         assert!(!passes_check(&step), "a missing pgrep must not pass");
