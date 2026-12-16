@@ -3,13 +3,12 @@
 use std::{
     fmt::Write as _,
     fs::File,
-    io::{self, BufRead, BufReader, IsTerminal, Read, Write as _},
+    io::{self, BufRead, IsTerminal, Read, Write as _},
     mem::{self, MaybeUninit},
     os::fd::AsRawFd,
-    path::Path,
 };
 
-use crate::ui::{self, Paint};
+use crate::ui::{self, Answers, Paint};
 
 const HELP: &str = "↑↓ or j k move, space ticks, a ticks all, enter takes, q quits";
 
@@ -274,10 +273,10 @@ pub(crate) fn render(
 pub(crate) fn pick(
     rows: &[Row],
     footer: &[String],
-    tty: &Path,
+    answers: &Answers,
     paint: Paint,
 ) -> Option<Vec<usize>> {
-    let Ok(terminal) = File::options().read(true).write(true).open(tty) else {
+    let Ok(terminal) = File::options().read(true).write(true).open(answers.tty()) else {
         return Some(Vec::new());
     };
     if terminal.is_terminal() {
@@ -286,12 +285,9 @@ pub(crate) fn pick(
             Err(error) => ui::note(&format!("the checklist failed: {error}")),
         }
     }
-    let Ok(terminal) = File::open(tty) else {
-        return Some(Vec::new());
-    };
     // A terminal echoes the answer, a file does not
-    let echo = !terminal.is_terminal();
-    Some(typed(rows, footer, BufReader::new(terminal), echo, paint))
+    let picked = answers.read(|reader, terminal| typed(rows, footer, reader, !terminal, paint));
+    Some(picked.unwrap_or_default())
 }
 
 fn typed(
@@ -471,6 +467,8 @@ impl Drop for Raw {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::ui::Color;
 
@@ -661,9 +659,9 @@ mod tests {
 
     #[test]
     fn no_terminal_takes_nothing() {
-        let missing = Path::new("/nonexistent/tty");
+        let missing = Answers::new(PathBuf::from("/nonexistent/tty"));
         assert_eq!(
-            pick(&rows(2), &[], missing, Paint(Color::Off)),
+            pick(&rows(2), &[], &missing, Paint(Color::Off)),
             Some(vec![])
         );
     }

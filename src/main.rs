@@ -288,7 +288,7 @@ fn free_text(home: &Path) -> String {
 struct Session {
     mode: Mode,
     guard: Guard,
-    tty: PathBuf,
+    answers: ui::Answers,
     paint: Paint,
 }
 
@@ -1156,7 +1156,7 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     }
 
     ui::say(&format!("\n{}", paint.title("Reclaim")));
-    let ask = |rows: &[Row], footer: &[String]| pick::pick(rows, footer, &session.tty, paint);
+    let ask = |rows: &[Row], footer: &[String]| pick::pick(rows, footer, &session.answers, paint);
     let Some(taken) = session.choose(&plans, &quiet, ask) else {
         ui::say("Quit, nothing changed.");
         return Ok(());
@@ -1181,7 +1181,7 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     if request.trash == Trash::Empty {
         let items = bin::items(home);
         let what = format!("empty the Trash for good, all {items} items in it");
-        emptying = if ui::confirm(&what, &session.tty, paint) && empty_trash(home, paint) {
+        emptying = if ui::confirm(&what, &session.answers, paint) && empty_trash(home, paint) {
             Emptying::Done
         } else {
             Emptying::NotDone
@@ -1267,8 +1267,12 @@ fn run() -> Result<()> {
         Request::Clean(request) => {
             let session = Session {
                 mode: request.mode,
-                tty: env::var_os("RECLAIM_TTY")
-                    .map_or_else(|| PathBuf::from("/dev/tty"), PathBuf::from),
+                // Answers from a file would give consent no one typed, so only a test build reads one
+                answers: ui::Answers::new(
+                    env::var_os("RECLAIM_TTY")
+                        .filter(|_| cfg!(debug_assertions))
+                        .map_or_else(|| PathBuf::from("/dev/tty"), PathBuf::from),
+                ),
                 guard,
                 paint,
             };
@@ -1381,7 +1385,7 @@ mod tests {
         Session {
             mode,
             guard: Guard::new(PathBuf::from("/Users/someone"), None),
-            tty: PathBuf::from("/nonexistent/tty"),
+            answers: ui::Answers::new(PathBuf::from("/nonexistent/tty")),
             paint: Paint(Color::Off),
         }
     }
