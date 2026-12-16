@@ -30,6 +30,9 @@ pub(crate) struct Report<'a> {
     pub(crate) quiet: &'a [String],
     /// The size of the Trash after the run, `None` when it cannot be read.
     pub(crate) trash: Option<u64>,
+    pub(crate) trash_folder: &'a Path,
+    /// No desktop runs, so nothing empties the Trash unless reclaim does.
+    pub(crate) headless: bool,
     pub(crate) emptying: Emptying,
     /// The free space before and after the run.
     pub(crate) free: (Option<u64>, Option<u64>),
@@ -40,7 +43,7 @@ pub(crate) struct Report<'a> {
 pub(crate) enum Emptying {
     /// No `--empty-trash`.
     NotAsked,
-    /// `--empty-trash` was given, and the user said no or Finder failed.
+    /// `--empty-trash` was given, and the user said no or emptying failed.
     NotDone,
     Done,
 }
@@ -265,12 +268,13 @@ fn in_the_trash(report: &Report<'_>, home: &Path, paint: Paint) -> Vec<String> {
     } else {
         table(&rows, paint)
     };
+    let folder = ui::short(report.trash_folder, home);
     let holds = match report.trash {
         Some(bytes) => format!(
-            "The Trash holds {} now.",
+            "The Trash in {folder} holds {} now.",
             paint.yellow(&Human(bytes).to_string())
         ),
-        None => "~/.Trash could not be read.".to_owned(),
+        None => format!("{folder} could not be read."),
     };
     let comes_back = match report.emptying {
         Emptying::Done => "It was emptied, so the space is back.",
@@ -280,6 +284,15 @@ fn in_the_trash(report: &Report<'_>, home: &Path, paint: Paint) -> Vec<String> {
         }
     };
     lines.push(format!("  {holds} {comes_back}"));
+    if report.headless && report.emptying != Emptying::Done {
+        lines.push(format!(
+            "  {}",
+            paint.dim(
+                "No desktop runs here, so nothing empties the Trash on its own. Pass \
+                 --empty-trash to free the space."
+            )
+        ));
+    }
     for outcome in report.outcomes {
         if let Some(left) = outcome.left_behind() {
             lines.push(format!(
@@ -484,6 +497,7 @@ mod tests {
                 action: Action::Run("true".to_owned()),
                 consent: Consent::Default,
                 note: None,
+                os: None,
             },
             work,
             kept,
@@ -518,6 +532,8 @@ mod tests {
             idle: &[],
             quiet: &[],
             trash: Some(5 * GIGABYTE),
+            trash_folder: Path::new("/Users/someone/.Trash"),
+            headless: false,
             emptying: Emptying::NotAsked,
             free: (Some(100 * GIGABYTE), Some(103 * GIGABYTE)),
         }
@@ -607,7 +623,7 @@ mod tests {
                 "In the Trash",
                 "  rust-target  27 items  18.0G (frees 3.0G)",
                 "  npm            1 item  1.0G",
-                "  The Trash holds 5.0G now. The space comes back only when it is emptied, \
+                "  The Trash in ~/.Trash holds 5.0G now. The space comes back only when it is emptied, \
                  or pass --empty-trash.",
                 "Not cleaned",
                 "  claude-sessions  not ticked  2.0G",
@@ -669,7 +685,7 @@ mod tests {
             "Emptied from the Trash",
             "  claude-sessions  1.0G  partly, see Not cleaned",
             "  claude-sessions  121 items  1.0G",
-            "  The Trash holds 0B now. It was emptied, so the space is back.",
+            "  The Trash in ~/.Trash holds 0B now. It was emptied, so the space is back.",
             "  left: 180 files of claude-sessions are still in \
              ~/.local/state/reclaim/reclaim claude-sessions",
             "  failed claude-sessions: the volume has no Trash",
@@ -679,6 +695,40 @@ mod tests {
                 "{expected}\n{lines:#?}"
             );
         }
+    }
+
+    #[test]
+    fn a_headless_linux_trash_is_named_and_says_nothing_empties_it() {
+        let taken: [Plan; 0] = [];
+        let outcomes: [Outcome; 0] = [];
+        let headless = "  No desktop runs here, so nothing empties the Trash on its own. \
+                        Pass --empty-trash to free the space.";
+        let report = Report {
+            trash_folder: Path::new("/Users/someone/.local/share/Trash"),
+            headless: true,
+            trash: None,
+            ..report(&taken, &outcomes)
+        };
+        let lines = render_plain(&report);
+        for expected in [
+            "  ~/.local/share/Trash could not be read. The space comes back only when it is \
+             emptied, or pass --empty-trash.",
+            headless,
+        ] {
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "{expected}\n{lines:#?}"
+            );
+        }
+
+        let emptied = Report {
+            emptying: Emptying::Done,
+            ..report
+        };
+        assert!(
+            !render_plain(&emptied).iter().any(|line| line == headless),
+            "an emptied Trash needs no hint"
+        );
     }
 
     #[test]
@@ -740,7 +790,7 @@ mod tests {
         assert!(lines.contains(&"In the Trash".to_owned()), "{lines:#?}");
         assert!(
             lines.contains(
-                &"  The Trash holds 5.0G now. The space comes back only when it is emptied."
+                &"  The Trash in ~/.Trash holds 5.0G now. The space comes back only when it is emptied."
                     .to_owned()
             ),
             "{lines:#?}"

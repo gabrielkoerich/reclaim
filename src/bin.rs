@@ -1,16 +1,25 @@
-//! Moves paths to the Trash, many small ones as one folder, and keeps a log of each.
+//! Moves paths to the Trash, many small ones as one folder, and keeps a log of each. Measures
+//! and empties the Trash of the user.
 
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::{
+    env,
     fs::{self, File},
-    io::Write as _,
+    io::{self, Write as _},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
+};
+#[cfg(not(target_os = "macos"))]
+use std::{
+    ffi::OsStr,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
 };
 
 #[cfg(target_os = "macos")]
 use trash::macos::{DeleteMethod, TrashContextExtMacos};
 
-use crate::ui;
+use crate::{size::Tally, ui};
 
 /// More paths than this go to the Trash as one folder, not as that many loose items.
 const BUNDLE_OVER: usize = 50;
@@ -39,7 +48,7 @@ pub(crate) fn trash<'a>(home: &Path, name: &str, paths: &[&'a Path]) -> Trashed<
     let trashed = if paths.len() > BUNDLE_OVER {
         trash_bundle(home, name, paths)
     } else {
-        trash_each(paths, move_to_trash)
+        trash_each(paths, |paths| move_to_trash(home, paths))
     };
     log(home, &trashed.moved);
     trashed
@@ -56,7 +65,7 @@ fn trash_bundle<'a>(home: &Path, name: &str, paths: &[&'a Path]) -> Trashed<'a> 
             left: None,
         };
     }
-    match move_to_trash(&[&bundle]) {
+    match move_to_trash(home, &[&bundle]) {
         Ok(()) => Trashed {
             moved: paths.get(..gathered).unwrap_or_default().to_vec(),
             error,
@@ -137,16 +146,230 @@ fn gather(home: &Path, name: &str, paths: &[&Path]) -> (PathBuf, usize, Option<S
 }
 
 #[cfg(target_os = "macos")]
-fn move_to_trash(paths: &[&Path]) -> Result<(), String> {
+fn move_to_trash(_home: &Path, paths: &[&Path]) -> Result<(), String> {
     // Finder is the default and needs automation permission, the file manager does not
     let mut context = trash::TrashContext::default();
     context.set_delete_method(DeleteMethod::NsFileManager);
     context.delete_all(paths).map_err(|error| error.to_string())
 }
 
+/// The freedesktop Trash, once the home Trash is checked. The plan keeps what is on another
+/// filesystem, so the `.Trash-$uid` of another mount is never used.
 #[cfg(not(target_os = "macos"))]
-fn move_to_trash(_paths: &[&Path]) -> Result<(), String> {
-    Err("the Trash is only supported on macOS for now".to_owned())
+fn move_to_trash(home: &Path, paths: &[&Path]) -> Result<(), String> {
+    checked(home)?;
+    trash::delete_all(paths).map_err(|error| error.to_string())
+}
+
+/// The folder of the user's Trash.
+#[cfg(target_os = "macos")]
+pub(crate) fn folder(home: &Path) -> PathBuf {
+    home.join(".Trash")
+}
+
+/// The folder of the user's Trash, where the trash crate puts what it moves.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn folder(home: &Path) -> PathBuf {
+    folder_in(home, env::var_os("XDG_DATA_HOME").as_deref())
+}
+
+/// The home Trash of the freedesktop spec, which ignores an `XDG_DATA_HOME` that is not absolute.
+#[cfg(not(target_os = "macos"))]
+fn folder_in(home: &Path, xdg_data_home: Option<&OsStr>) -> PathBuf {
+    match xdg_data_home
+        .map(Path::new)
+        .filter(|data| data.is_absolute())
+    {
+        Some(data) => data.join("Trash"),
+        None => home.join(".local/share/Trash"),
+    }
+}
+
+/// The home Trash, when it is safe to move to and to empty. The trash crate takes a relative
+/// `XDG_DATA_HOME` as it is, so one stops it from writing in the current folder.
+#[cfg(not(target_os = "macos"))]
+fn checked(home: &Path) -> Result<PathBuf, String> {
+    if let Some(data) = env::var_os("XDG_DATA_HOME").filter(|data| !data.is_empty())
+        && !Path::new(&data).is_absolute()
+    {
+        return Err(format!(
+            "XDG_DATA_HOME is {}, not an absolute path, unset it or make it absolute",
+            Path::new(&data).display()
+        ));
+    }
+    let folder = folder(home);
+    // SAFETY: getuid has no preconditions and cannot fail
+    let user = unsafe { libc::getuid() };
+    check(&folder, home, user)?;
+    Ok(folder)
+}
+
+/// Refuses a Trash outside the home folder, and a Trash, `files` or `info` that is a symlink or
+/// belongs to another user. Parts that do not exist yet pass.
+#[cfg(not(target_os = "macos"))]
+fn check(folder: &Path, home: &Path, user: u32) -> Result<(), String> {
+    let existing = folder.ancestors().find(|ancestor| ancestor.exists());
+    let resolved = existing.and_then(|ancestor| ancestor.canonicalize().ok());
+    let is_inside = resolved.is_some_and(|resolved| resolved.starts_with(home))
+        && folder.starts_with(home)
+        && folder != home
+        && !folder.components().any(|part| part.as_os_str() == "..");
+    if !is_inside {
+        return Err(format!(
+            "the Trash {} is not in the home folder",
+            folder.display()
+        ));
+    }
+    for part in [
+        folder.to_path_buf(),
+        folder.join("files"),
+        folder.join("info"),
+    ] {
+        let Ok(metadata) = fs::symlink_metadata(&part) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(format!("{} is a symlink", part.display()));
+        }
+        if metadata.uid() != user {
+            return Err(format!("{} belongs to another user", part.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Where the items of the Trash are, one entry per item.
+fn items_folder(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        folder(home)
+    } else {
+        folder(home).join("files")
+    }
+}
+
+/// How many items the Trash holds.
+pub(crate) fn items(home: &Path) -> usize {
+    fs::read_dir(items_folder(home)).map_or(0, Iterator::count)
+}
+
+/// What the items in the Trash take, as `du` counts them. `None` when it cannot be listed, as
+/// macOS refuses without Full Disk Access. A Trash that was never made holds nothing.
+pub(crate) fn size(home: &Path) -> Option<u64> {
+    #[cfg(not(target_os = "macos"))]
+    let folder = checked(home).ok()?;
+    #[cfg(target_os = "macos")]
+    let folder = folder(home);
+    let parts = if cfg!(target_os = "macos") {
+        vec![folder]
+    } else {
+        vec![folder.join("files"), folder.join("info")]
+    };
+    let mut tally = Tally::default();
+    for part in parts {
+        match fs::read_dir(&part) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    tally.merge(Tally::of(&entry.path()));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(tally.size().allocated)
+}
+
+/// Whether no desktop runs, so no file manager ever empties the Trash.
+pub(crate) fn is_headless() -> bool {
+    !cfg!(target_os = "macos")
+        && ["DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"]
+            .iter()
+            .all(|name| env::var_os(name).is_none_or(|value| value.is_empty()))
+}
+
+/// Empties the Trash through Finder.
+#[cfg(target_os = "macos")]
+pub(crate) fn empty(_home: &Path) -> Result<(), String> {
+    let script = r#"tell application "Finder" to empty trash"#;
+    let status = Command::new("osascript")
+        .args(["-e", script])
+        .status()
+        .map_err(|error| error.to_string())?;
+    if !status.success() {
+        return Err(format!("Finder: {status}"));
+    }
+    Ok(())
+}
+
+/// Empties the home Trash: every item, its info file and the cache of folder sizes. The Trash of
+/// other mounts stays, and so does an item that holds another filesystem.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn empty(home: &Path) -> Result<(), String> {
+    let folder = checked(home)?;
+    let files = folder.join("files");
+    let info = folder.join("info");
+    let mut left: Vec<PathBuf> = Vec::new();
+    for (part, is_info) in [(&files, false), (&info, true)] {
+        let entries = match fs::read_dir(part) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{}: {error}", part.display())),
+        };
+        let device = fs::symlink_metadata(part)
+            .map_err(|error| format!("{}: {error}", part.display()))?
+            .dev();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // The info file of an item that stays keeps saying where it came from
+            let item = path.file_stem().map(|stem| files.join(stem));
+            if is_info && item.is_some_and(|item| fs::symlink_metadata(item).is_ok()) {
+                continue;
+            }
+            purge(&path, device, &mut left)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+    }
+    match fs::remove_file(folder.join("directorysizes")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.to_string()),
+        Ok(()) | Err(_) => {}
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    let left: Vec<String> = left.iter().map(|path| path.display().to_string()).collect();
+    Err(format!(
+        "left what is on another filesystem: {}",
+        left.join(", ")
+    ))
+}
+
+/**
+ * Deletes `path` for good without following symlinks. A read-only folder, such as one of the Go
+ * module cache, is made writable first, as Finder does. Nothing off `device` is entered, changed or
+ * deleted, so a mount carried into the Trash stays whole, in `left` with the folders that hold it
+ **/
+#[cfg(not(target_os = "macos"))]
+fn purge(path: &Path, device: u64, left: &mut Vec<PathBuf>) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.dev() != device {
+        left.push(path.to_path_buf());
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        return fs::remove_file(path);
+    }
+    let mode = metadata.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    let before = left.len();
+    for entry in fs::read_dir(path)? {
+        purge(&entry?.path(), device, left)?;
+    }
+    if left.len() > before {
+        return Ok(());
+    }
+    fs::remove_dir(path)
 }
 
 /// Appends the paths to `trashed.log` in the state folder, to trace a mistake.
@@ -180,6 +403,9 @@ fn log(home: &Path, paths: &[&Path]) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "macos"))]
+    use std::os::unix::fs::symlink;
+
     use super::*;
 
     #[test]
@@ -243,6 +469,131 @@ mod tests {
         assert_eq!(trashed.moved, [paths[0]]);
         assert_eq!(trashed.error.as_deref(), Some("the volume has no Trash"));
         assert_eq!(trash_each(&paths[1..], |_| Ok(())).moved, &paths[1..]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_trash_follows_xdg_data_home() {
+        let home = Path::new("/home/someone");
+        assert_eq!(
+            folder_in(home, None),
+            Path::new("/home/someone/.local/share/Trash")
+        );
+        assert_eq!(
+            folder_in(home, Some(OsStr::new(""))),
+            Path::new("/home/someone/.local/share/Trash")
+        );
+        assert_eq!(
+            folder_in(home, Some(OsStr::new("/data"))),
+            Path::new("/data/Trash")
+        );
+        for relative in ["rel", "~/data"] {
+            assert_eq!(
+                folder_in(home, Some(OsStr::new(relative))),
+                Path::new("/home/someone/.local/share/Trash"),
+                "the spec ignores a relative path"
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn user() -> u32 {
+        // SAFETY: getuid has no preconditions and cannot fail
+        unsafe { libc::getuid() }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_trash_outside_home_a_symlink_or_of_another_user_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let trash = home.join(".local/share/Trash");
+        fs::create_dir_all(&home).unwrap();
+        assert_eq!(check(&trash, &home, user()), Ok(()), "a Trash not made yet");
+        fs::create_dir_all(trash.join("files")).unwrap();
+        assert_eq!(check(&trash, &home, user()), Ok(()));
+
+        let error = check(Path::new("/Trash"), &home, user()).unwrap_err();
+        assert!(error.contains("not in the home folder"), "{error}");
+        assert!(
+            check(&home, &home, user()).is_err(),
+            "the home folder itself"
+        );
+        assert!(check(&home.join("../outside/Trash"), &home, user()).is_err());
+        assert!(check(&trash, &home, user() + 1).is_err(), "another user");
+
+        let outside = root.join("outside");
+        fs::create_dir_all(outside.join("files")).unwrap();
+        let linked = home.join("linked");
+        symlink(&outside, &linked).unwrap();
+        let error = check(&linked.join("Trash"), &home, user()).unwrap_err();
+        assert!(error.contains("not in the home folder"), "{error}");
+
+        let other = home.join("other/Trash");
+        fs::create_dir_all(&other).unwrap();
+        symlink(outside.join("files"), other.join("files")).unwrap();
+        let error = check(&other, &home, user()).unwrap_err();
+        assert!(error.ends_with("files is a symlink"), "{error}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn purge_deletes_read_only_folders_and_not_what_a_link_points_to() {
+        let root = tempfile::tempdir().unwrap();
+        let kept = root.path().join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(kept.join("file"), "stays").unwrap();
+        let item = root.path().join("item");
+        fs::create_dir_all(item.join("mod/pkg")).unwrap();
+        fs::write(item.join("mod/pkg/go.mod"), "module x").unwrap();
+        symlink(&kept, item.join("link")).unwrap();
+        for folder in ["mod/pkg", "mod"] {
+            fs::set_permissions(item.join(folder), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let device = fs::symlink_metadata(root.path()).unwrap().dev();
+        let mut left: Vec<PathBuf> = Vec::new();
+        purge(&item, device, &mut left).unwrap();
+        assert!(!item.exists(), "the item is gone");
+        assert_eq!(left, [] as [PathBuf; 0]);
+        assert_eq!(fs::read_to_string(kept.join("file")).unwrap(), "stays");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn purge_leaves_what_is_on_another_device() {
+        let root = tempfile::tempdir().unwrap();
+        let item = root.path().join("item");
+        fs::create_dir_all(item.join("deep")).unwrap();
+        fs::write(item.join("deep/file"), "stays").unwrap();
+        let device = fs::symlink_metadata(root.path()).unwrap().dev();
+
+        let mut left: Vec<PathBuf> = Vec::new();
+        purge(&item, device.wrapping_add(1), &mut left).unwrap();
+        assert_eq!(left, [item.as_path()]);
+        assert_eq!(fs::read_to_string(item.join("deep/file")).unwrap(), "stays");
+    }
+
+    /// CI mounts a tmpfs at `RECLAIM_TEST_MOUNT`, the folders that hold it stay with it.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn purge_never_enters_a_real_mount() {
+        let Some(mount) = env::var_os("RECLAIM_TEST_MOUNT").map(PathBuf::from) else {
+            return;
+        };
+        let holder = mount.parent().unwrap();
+        fs::write(mount.join("fresh.txt"), "precious").unwrap();
+        let device = fs::symlink_metadata(holder).unwrap().dev();
+
+        let mut left: Vec<PathBuf> = Vec::new();
+        purge(holder, device, &mut left).unwrap();
+        assert_eq!(left, [mount.as_path()]);
+        assert!(holder.is_dir(), "the folder that holds the mount stays");
+        assert_eq!(
+            fs::read_to_string(mount.join("fresh.txt")).unwrap(),
+            "precious"
+        );
     }
 
     #[test]

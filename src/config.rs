@@ -28,6 +28,15 @@ pub(crate) struct Step {
     pub(crate) consent: Consent,
     /// A line shown with the step, for what the size cannot say.
     pub(crate) note: Option<String>,
+    /// The one system the step applies to, `None` for every system.
+    pub(crate) os: Option<Os>,
+}
+
+impl Step {
+    /// Whether the step applies on `os`.
+    pub(crate) fn runs_on(&self, os: Os) -> bool {
+        self.os.is_none_or(|only| only == os)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +92,32 @@ pub(crate) enum Consent {
     Forced,
 }
 
+/// A system a step can be kept to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Os {
+    Macos,
+    Linux,
+}
+
+impl Os {
+    /// The system reclaim was built for. Every Unix other than macOS counts as Linux.
+    pub(crate) fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else {
+            Self::Linux
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Macos => "macOS",
+            Self::Linux => "Linux",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFile {
@@ -126,6 +161,7 @@ struct RawStep {
     #[serde(default)]
     consent: Consent,
     note: Option<String>,
+    os: Option<Os>,
 }
 
 impl TryFrom<RawStep> for Step {
@@ -190,6 +226,7 @@ impl TryFrom<RawStep> for Step {
             action,
             consent: raw.consent,
             note: raw.note,
+            os: raw.os,
         })
     }
 }
@@ -393,6 +430,54 @@ mod tests {
                 roots: vec!["~/code".to_owned()],
                 days: 7
             }
+        );
+    }
+
+    #[test]
+    fn every_built_in_step_under_library_or_xcode_is_kept_to_macos() {
+        let steps = merge(BUILT_IN, None).unwrap().steps;
+        let mut mac_only: Vec<&str> = Vec::new();
+        for step in &steps {
+            let is_apple = match &step.action {
+                Action::Trash { patterns, .. } => patterns
+                    .iter()
+                    .all(|pattern| pattern.starts_with("~/Library/")),
+                Action::Run(command) => command.contains("xcrun"),
+                Action::Worktrees { .. } | Action::Cargo { .. } | Action::Toolchains { .. } => {
+                    false
+                }
+            };
+            if is_apple {
+                assert_eq!(step.os, Some(Os::Macos), "{} must be macOS only", step.name);
+                mac_only.push(&step.name);
+            } else {
+                assert_eq!(step.os, None, "{} applies everywhere", step.name);
+            }
+        }
+        for name in [
+            "library-caches",
+            "brave-cache",
+            "simulators",
+            "xcode-derived-data",
+            "simulator-data",
+        ] {
+            assert!(mac_only.contains(&name), "{name} is missing");
+        }
+    }
+
+    #[test]
+    fn a_step_can_be_kept_to_one_system() {
+        let user = "[[step]]\nname = \"x\"\nrun = \"true\"\nos = \"linux\"\n";
+        let step = &merge(BASE, Some(user)).unwrap().steps[2];
+        assert_eq!(step.os, Some(Os::Linux));
+        assert!(step.runs_on(Os::Linux));
+        assert!(!step.runs_on(Os::Macos));
+        assert!(merge(BASE, None).unwrap().steps[0].runs_on(Os::Macos));
+
+        let unknown = "[[step]]\nname = \"x\"\nrun = \"true\"\nos = \"windows\"\n";
+        assert!(
+            merge(unknown, None).is_err(),
+            "an unknown system is an error"
         );
     }
 

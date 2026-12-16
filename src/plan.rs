@@ -278,7 +278,7 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
             if let Some(marker) = marker {
                 found.retain(|path| path.join(marker).is_file());
             }
-            plan_trash(trash_targets(found, *age, now), guard, care)
+            plan_found(found, *age, now, guard, care)
         }
         Action::Worktrees { roots } => plan_worktrees(roots, guard, care),
         Action::Cargo { roots, days } => plan_cargo(roots, *days, now, guard, care),
@@ -286,7 +286,7 @@ pub(crate) fn plan(step: &Step, guard: &Guard, now: SystemTime, care: Care) -> O
             let rustup_home =
                 env::var_os("RUSTUP_HOME").map_or_else(|| home.join(".rustup"), PathBuf::from);
             let unused = rustup::unused(&rustup_home, &resolve(roots, home));
-            plan_trash(trash_targets(unused, None, now), guard, care)
+            plan_found(unused, None, now, guard, care)
         }
     };
     if work == Work::Nothing && kept.is_empty() {
@@ -340,6 +340,42 @@ pub(crate) fn passes_check(step: &Step) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+/// Plans the paths a step found: what is on or holds another filesystem stays, then the guard
+/// and the age decide.
+fn plan_found(
+    found: Vec<PathBuf>,
+    age: Option<Age>,
+    now: SystemTime,
+    guard: &Guard,
+    care: Care,
+) -> (Work, Vec<Kept>) {
+    let (targets, mut kept) = trash_targets(found, age, now, size::device(guard.home()));
+    let (work, mut refused) = plan_trash(targets, guard, care);
+    kept.append(&mut refused);
+    (work, kept)
+}
+
+/**
+ * Why a path stays that is not on the filesystem of the home folder: a mount point, or a path in a
+ * mount. Asked before anything in it is read, as reading a network or FUSE mount downloads it
+ **/
+fn on_other_filesystem(path: &Path, home_device: Option<u64>) -> Option<Kept> {
+    let device = fs::symlink_metadata(path).ok()?.dev();
+    (Some(device) != home_device).then(|| Kept {
+        path: path.to_path_buf(),
+        why: "it is on another filesystem".to_owned(),
+    })
+}
+
+/// Why a path stays that holds a mount. The walk left the mount out, so its size and dates are
+/// unknown, and the move to the Trash would carry the mount with it.
+fn holds_mount(path: &Path, tally: &Tally) -> Option<Kept> {
+    tally.mounts().first().map(|mount| Kept {
+        path: path.to_path_buf(),
+        why: format!("it holds another filesystem at {}", mount.display()),
+    })
 }
 
 /// Splits the targets into what may go and what stays, with the reason for each that stays.
@@ -430,9 +466,14 @@ fn plan_cargo(
     care: Care,
 ) -> (Work, Vec<Kept>) {
     let cutoff = cutoff(days, now);
+    let home_device = size::device(guard.home());
     let mut building: Vec<Kept> = Vec::new();
     let mut targets: Vec<Target> = Vec::new();
     for folder in cargo::targets(&resolve(roots, guard.home())) {
+        if let Some(kept) = on_other_filesystem(&folder, home_device) {
+            building.push(kept);
+            continue;
+        }
         let parts = match cargo::sweep(&folder, cutoff) {
             Sweep::Building => {
                 building.push(Kept {
@@ -445,10 +486,11 @@ fn plan_cargo(
             Sweep::Parts(parts) => parts,
             Sweep::Whole => Vec::new(),
             Sweep::Unknown => {
-                let is_old = folder.ends_with("target")
-                    && Tally::of(&folder)
-                        .newest()
-                        .is_some_and(|newest| newest < cutoff);
+                let is_old = folder.ends_with("target") && {
+                    let tally = Tally::of(&folder);
+                    tally.mounts().is_empty()
+                        && tally.newest().is_some_and(|newest| newest < cutoff)
+                };
                 if !is_old {
                     continue;
                 }
@@ -461,6 +503,10 @@ fn plan_cargo(
         }
         for part in &parts {
             tally.merge(Tally::of(part));
+        }
+        if let Some(kept) = holds_mount(&folder, &tally) {
+            building.push(kept);
+            continue;
         }
         targets.push(Target {
             size: tally.size(),
@@ -491,8 +537,14 @@ fn cutoff(days: u64, now: SystemTime) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// The matches as targets with their sizes, cut down by the age when the step has one.
-fn trash_targets(found: Vec<PathBuf>, age: Option<Age>, now: SystemTime) -> Vec<Target> {
+/// The matches as targets with their sizes, cut down by the age when the step has one, and the
+/// matches that stay as they are on or hold another filesystem.
+fn trash_targets(
+    found: Vec<PathBuf>,
+    age: Option<Age>,
+    now: SystemTime,
+    home_device: Option<u64>,
+) -> (Vec<Target>, Vec<Kept>) {
     let cutoff = age.map(|age| cutoff(age.days, now));
     let target = |path: PathBuf, tally: &Tally| Target {
         size: tally.size(),
@@ -501,8 +553,14 @@ fn trash_targets(found: Vec<PathBuf>, age: Option<Age>, now: SystemTime) -> Vec<
         parts: Vec::new(),
     };
     let mut targets: Vec<Target> = Vec::new();
+    let mut kept: Vec<Kept> = Vec::new();
     for path in found {
+        if let Some(other) = on_other_filesystem(&path, home_device) {
+            kept.push(other);
+            continue;
+        }
         match (age.map(|age| age.each), cutoff) {
+            // Each file goes alone, and the walk for them never enters a mount
             (Some(Each::File), Some(cutoff)) => {
                 for file in old_files(path, cutoff) {
                     let tally = Tally::of(&file);
@@ -512,17 +570,22 @@ fn trash_targets(found: Vec<PathBuf>, age: Option<Age>, now: SystemTime) -> Vec<
             (Some(Each::Entry), Some(cutoff)) => {
                 // The newest change anywhere inside, a folder's own date misses those
                 let tally = Tally::of(&path);
-                if tally.newest().is_some_and(|newest| newest < cutoff) {
+                if let Some(mount) = holds_mount(&path, &tally) {
+                    kept.push(mount);
+                } else if tally.newest().is_some_and(|newest| newest < cutoff) {
                     targets.push(target(path, &tally));
                 }
             }
             _ => {
                 let tally = Tally::of(&path);
-                targets.push(target(path, &tally));
+                match holds_mount(&path, &tally) {
+                    Some(mount) => kept.push(mount),
+                    None => targets.push(target(path, &tally)),
+                }
             }
         }
     }
-    targets
+    (targets, kept)
 }
 
 fn find_program(program: &str) -> Option<PathBuf> {
@@ -572,6 +635,9 @@ fn matches(patterns: &[String], home: &Path) -> Vec<PathBuf> {
 }
 
 fn old_files(root: PathBuf, cutoff: SystemTime) -> Vec<PathBuf> {
+    let Ok(device) = fs::symlink_metadata(&root).map(|metadata| metadata.dev()) else {
+        return Vec::new();
+    };
     let mut files: Vec<PathBuf> = Vec::new();
     let mut pending: Vec<PathBuf> = vec![root];
     while let Some(current) = pending.pop() {
@@ -579,6 +645,10 @@ fn old_files(root: PathBuf, cutoff: SystemTime) -> Vec<PathBuf> {
             continue;
         };
         if metadata.is_dir() {
+            if !size::may_enter(&metadata, device) {
+                continue;
+            }
+
             if let Ok(entries) = fs::read_dir(&current) {
                 pending.extend(entries.flatten().map(|entry| entry.path()));
             }
@@ -757,6 +827,7 @@ mod tests {
             },
             consent: Consent::Default,
             note: None,
+            os: None,
         }
     }
 
@@ -778,6 +849,77 @@ mod tests {
         let mut paths: Vec<PathBuf> = targets.iter().map(|target| target.path.clone()).collect();
         paths.sort();
         paths
+    }
+
+    #[test]
+    fn a_match_on_another_filesystem_stays_and_is_not_read() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let now = SystemTime::now();
+        write(&home.join(".cache/a/blob"), 40, now);
+        write(&home.join(".cache/b"), 40, now);
+        let device = size::device(&home).unwrap();
+        let found = vec![home.join(".cache/a"), home.join(".cache/b")];
+        let age = None;
+
+        let (targets, kept) = trash_targets(found.clone(), age, now, Some(device));
+        assert_eq!((targets.len(), kept.len()), (2, 0));
+        let (targets, kept) = trash_targets(found, age, now, Some(device.wrapping_add(1)));
+        assert_eq!(targets, []);
+        let reasons: Vec<&str> = kept.iter().map(|kept| &*kept.why).collect();
+        assert_eq!(reasons, ["it is on another filesystem"; 2]);
+    }
+
+    /// CI mounts a tmpfs at `RECLAIM_TEST_MOUNT`, two levels under a folder that stands for home.
+    #[test]
+    fn a_match_that_holds_or_is_a_mount_stays() {
+        let Some(mount) = env::var_os("RECLAIM_TEST_MOUNT").map(PathBuf::from) else {
+            return;
+        };
+        let holder = mount.parent().unwrap();
+        let home = holder.parent().unwrap().to_path_buf();
+        let name = holder.file_name().unwrap().to_string_lossy().into_owned();
+        fs::write(mount.join("fresh.txt"), "precious").unwrap();
+        let now = SystemTime::now();
+        let aged = |days| {
+            Some(Age {
+                days,
+                each: Each::Entry,
+            })
+        };
+
+        // An old entry whose only new file is on the mount, the walk cannot see it
+        for age in [aged(0), None] {
+            let plan = plan(
+                &trash_step(&["~/*"], age),
+                &guard(&home),
+                now,
+                Care::Careful,
+            );
+            let plan = plan.unwrap();
+            assert!(!plan.has_work(), "{plan:?}");
+            assert_eq!(
+                plan.kept,
+                [Kept {
+                    path: holder.to_path_buf(),
+                    why: format!("it holds another filesystem at {}", mount.display()),
+                }]
+            );
+        }
+        let at_the_mount = format!("~/{name}/*");
+        let plan = plan(
+            &trash_step(&[&at_the_mount], None),
+            &guard(&home),
+            now,
+            Care::Careful,
+        )
+        .unwrap();
+        let why: Vec<&str> = plan.kept.iter().map(|kept| &*kept.why).collect();
+        assert_eq!(why, ["it is on another filesystem"]);
+        assert_eq!(
+            fs::read_to_string(mount.join("fresh.txt")).unwrap(),
+            "precious"
+        );
     }
 
     #[test]

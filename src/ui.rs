@@ -5,9 +5,9 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Write as _},
     mem::MaybeUninit,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -255,30 +255,67 @@ pub(crate) fn short(path: &Path, home: &Path) -> String {
     }
 }
 
-/// Asks on the terminal and reads the answer from `tty`. No terminal means no.
-pub(crate) fn confirm(question: &str, tty: &Path, paint: Paint) -> bool {
-    let Ok(terminal) = File::open(tty) else {
-        return false;
-    };
-    let mut out = io::stdout();
-    let asked = write!(
-        out,
-        "  {} {question} {} ",
-        paint.pink("?"),
-        paint.pink("[y/N]")
-    );
-    if asked.and_then(|()| out.flush()).is_err() {
-        return false;
+/// The terminal questions are asked on, read through one buffer, so an answer typed ahead for
+/// the next question is not lost with the reader of the one before.
+#[derive(Debug)]
+pub(crate) struct Answers {
+    tty: PathBuf,
+    reader: Mutex<Option<(BufReader<File>, bool)>>,
+}
+
+impl Answers {
+    pub(crate) fn new(tty: PathBuf) -> Self {
+        Self {
+            tty,
+            reader: Mutex::new(None),
+        }
     }
-    let mut answer = String::new();
-    if BufReader::new(terminal).read_line(&mut answer).is_err() {
-        return false;
+
+    pub(crate) fn tty(&self) -> &Path {
+        &self.tty
     }
-    matches!(answer.trim_start().chars().next(), Some('y' | 'Y'))
+
+    /// Runs `read` on the reader of the terminal, opened on first use, with whether it is a
+    /// terminal. `None` when it cannot be opened.
+    pub(crate) fn read<T>(&self, read: impl FnOnce(&mut BufReader<File>, bool) -> T) -> Option<T> {
+        let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        if reader.is_none() {
+            let file = File::open(&self.tty).ok()?;
+            let terminal = file.is_terminal();
+            *reader = Some((BufReader::new(file), terminal));
+        }
+        let (reader, terminal) = reader.as_mut()?;
+        Some(read(reader, *terminal))
+    }
+}
+
+/// Asks on the terminal and reads the answer. No terminal means no.
+pub(crate) fn confirm(question: &str, answers: &Answers, paint: Paint) -> bool {
+    answers
+        .read(|reader, _| {
+            let mut out = io::stdout();
+            let asked = write!(
+                out,
+                "  {} {question} {} ",
+                paint.pink("?"),
+                paint.pink("[y/N]")
+            );
+            if asked.and_then(|()| out.flush()).is_err() {
+                return false;
+            }
+            let mut answer = String::new();
+            if reader.read_line(&mut answer).is_err() {
+                return false;
+            }
+            matches!(answer.trim_start().chars().next(), Some('y' | 'Y'))
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -344,8 +381,23 @@ mod tests {
     }
 
     #[test]
+    fn answers_typed_ahead_reach_the_next_question() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("answers");
+        fs::write(&file, "n\ny\n").unwrap();
+        let answers = Answers::new(file);
+        let paint = Paint(Color::Off);
+        assert!(!confirm("first", &answers, paint));
+        assert!(
+            confirm("second", &answers, paint),
+            "the second line was lost"
+        );
+        assert!(!confirm("third", &answers, paint), "the end of input is no");
+    }
+
+    #[test]
     fn a_missing_terminal_answers_no() {
-        let missing = Path::new("/nonexistent/tty");
-        assert!(!confirm("trash it", missing, Paint(Color::Off)));
+        let missing = Answers::new(PathBuf::from("/nonexistent/tty"));
+        assert!(!confirm("trash it", &missing, Paint(Color::Off)));
     }
 }

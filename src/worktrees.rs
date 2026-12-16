@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::secrets;
+use crate::{secrets, size};
 
 /// How deep under a root a repository is looked for.
 const REPOSITORY_DEPTH: usize = 3;
@@ -57,6 +57,9 @@ pub(crate) fn prune(repository: &Path) -> bool {
 
 /// The main checkouts under `root`: folders with a `.git` folder, not looked into further.
 fn repositories(root: &Path) -> Vec<PathBuf> {
+    let Some(device) = size::device(root) else {
+        return Vec::new();
+    };
     let mut found: Vec<PathBuf> = Vec::new();
     let mut pending: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     while let Some((folder, depth)) = pending.pop() {
@@ -72,7 +75,9 @@ fn repositories(root: &Path) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let hidden = entry.file_name().to_string_lossy().starts_with('.');
-            let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            let is_folder = entry
+                .metadata()
+                .is_ok_and(|metadata| size::may_enter(&metadata, device));
             if is_folder && !hidden && entry.file_name() != "node_modules" {
                 pending.push((entry.path(), depth + 1));
             }
