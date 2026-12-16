@@ -82,7 +82,7 @@ The built-in steps cover:
 
 `simulator-data` runs only when you name it and erases every simulator. `gradle` runs only when you name it and takes all of `~/.gradle/caches`, as Gradle prunes what it has not used in a month by itself. `hf-cache` runs only when you name it with `--force`, it is marked as forced in the checklist, and it needs a tick even with `--yes`. It takes Hugging Face models downloaded over a month ago, and the cache cannot tell a model in daily use from an unused one.
 
-Apple's own caches, such as CloudKit, are never touched. On Linux, JetBrains caches are left out, as they also hold the local history of each project. Nothing needs root, so apt, dnf, snap and the journal are left to their own tools. More than 50 files from one step go to the Trash as one folder that keeps their layout.
+Apple's own caches, such as CloudKit, are never touched. JetBrains caches are left out on both systems, as they also hold the local history of each project. Nothing needs root, so apt, dnf, snap and the journal are left to their own tools. More than 50 files from one step go to the Trash as one folder that keeps their layout.
 
 A size such as `18.2G (frees 3.1G)` means clones elsewhere keep the other 15.1 GB.
 

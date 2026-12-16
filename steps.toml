@@ -118,7 +118,6 @@ paths = [
     "~/Library/Caches/Cypress",
     "~/Library/Caches/electron",
     "~/Library/Caches/typescript",
-    "~/Library/Caches/JetBrains",
     "~/Library/Caches/ort.pyke.io",
 ]
 
