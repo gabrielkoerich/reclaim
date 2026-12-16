@@ -69,6 +69,14 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// Whether the plan has something to run or move.
+    pub(crate) fn has_work(&self) -> bool {
+        matches!(
+            self.work,
+            Work::Command(_) | Work::Trash(_) | Work::Worktrees(_)
+        )
+    }
+
     /// The paths the plan would move, for a command none.
     pub(crate) fn paths(&self) -> Vec<&Path> {
         match &self.work {
@@ -152,6 +160,88 @@ pub(crate) fn nested(paths: &[Vec<&Path>]) -> Vec<Vec<usize>> {
         groups.push(members);
     }
     groups
+}
+
+/// What a plan moves, one entry per target: its path, the paths that go, and its size.
+fn entries(plan: &Plan) -> Vec<(&Path, Vec<&Path>, Size)> {
+    match &plan.work {
+        Work::Command(_) | Work::Nothing | Work::Skipped(_) => Vec::new(),
+        Work::Trash(targets) => targets
+            .iter()
+            .map(|target| (&*target.path, going(target), target.size))
+            .collect(),
+        Work::Worktrees(worktrees) => worktrees
+            .iter()
+            .map(|(worktree, size)| (&*worktree.path, vec![&*worktree.path], *size))
+            .collect(),
+    }
+}
+
+/// One thing that goes: who moves it, its path, the paths that go, and its size.
+pub(crate) type Going<'a> = (usize, &'a Path, Vec<&'a Path>, Size);
+
+/**
+ * How much to take out of the size of each entry, so files that two owners move count once.
+ * An entry is taken out of the deepest entry of another owner that holds it. Of two equal
+ * paths the earlier owner keeps the size, as [`nested`] runs it first and the later finds the
+ * path gone
+ **/
+pub(crate) fn taken_out(entries: &[Going<'_>]) -> Vec<Size> {
+    let mut out = vec![Size::default(); entries.len()];
+    for (owner, path, _, size) in entries {
+        let holder = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (other, ..))| other != owner)
+            .filter_map(|(outer, (other, _, going, _))| {
+                going
+                    .iter()
+                    .filter(|held| path.starts_with(held) && (path != *held || other > owner))
+                    .map(|held| held.components().count())
+                    .max()
+                    .map(|depth| (depth, outer))
+            })
+            .max();
+        if let Some(taken) = holder.and_then(|(_, outer)| out.get_mut(outer)) {
+            *taken += *size;
+        }
+    }
+    out
+}
+
+/// The paths that go for a target: its parts, or the whole target when it has none.
+pub(crate) fn going(target: &Target) -> Vec<&Path> {
+    if target.parts.is_empty() {
+        vec![&*target.path]
+    } else {
+        target.parts.iter().map(|part| &**part).collect()
+    }
+}
+
+/// Takes out of each target what another plan moves inside it, see [`taken_out`]. The sizes
+/// are only for the line of what a pick takes, the report counts again from what moved
+pub(crate) fn without_nested(plans: &mut [Plan]) {
+    let entries: Vec<Going<'_>> = plans
+        .iter()
+        .enumerate()
+        .flat_map(|(index, plan)| {
+            entries(plan)
+                .into_iter()
+                .map(move |(path, going, size)| (index, path, going, size))
+        })
+        .collect();
+    let mut taken_out = taken_out(&entries).into_iter();
+    for plan in plans {
+        let sizes: Vec<&mut Size> = match &mut plan.work {
+            Work::Command(_) | Work::Nothing | Work::Skipped(_) => Vec::new(),
+            Work::Trash(targets) => targets.iter_mut().map(|target| &mut target.size).collect(),
+            Work::Worktrees(worktrees) => worktrees.iter_mut().map(|(_, size)| size).collect(),
+        };
+        for size in sizes {
+            let out = taken_out.next().unwrap_or_default();
+            *size = size.saturating_sub(out);
+        }
+    }
 }
 
 /// Plans a step, or returns `None` when it does not apply or has nothing to remove.
@@ -538,6 +628,113 @@ mod tests {
             [vec![0], vec![1], vec![2]],
             "/h/a does not hold /h/ab"
         );
+    }
+
+    fn trash_plan(name: &str, targets: &[(&str, u64)]) -> Plan {
+        Plan {
+            step: Step {
+                name: name.to_owned(),
+                ..trash_step(&[], None)
+            },
+            work: Work::Trash(
+                targets
+                    .iter()
+                    .map(|&(path, bytes)| Target {
+                        path: PathBuf::from(path),
+                        size: Size {
+                            allocated: bytes,
+                            unique: bytes,
+                            frees: bytes,
+                        },
+                        secret: None,
+                        parts: Vec::new(),
+                    })
+                    .collect(),
+            ),
+            kept: Vec::new(),
+        }
+    }
+
+    fn allocated(plans: &[Plan]) -> Vec<u64> {
+        plans
+            .iter()
+            .map(|plan| plan.size().map_or(0, |size| size.allocated))
+            .collect()
+    }
+
+    #[test]
+    fn a_nested_plan_counts_once() {
+        let mut plans = vec![
+            trash_plan(
+                "claude-jobs",
+                &[("/h/.claude/jobs/a", 30), ("/h/.claude/jobs/b", 10)],
+            ),
+            trash_plan("cache", &[("/h/.cache/x", 5)]),
+            trash_plan(
+                "claude-job-tmp",
+                &[("/h/.claude/jobs/a/tmp", 8), ("/h/.claude/jobs/b/tmp", 4)],
+            ),
+            trash_plan("deeper", &[("/h/.claude/jobs/a/tmp/run", 3)]),
+            trash_plan("same", &[("/h/.cache/x", 5)]),
+        ];
+        plan_sizes_sum_to(&plans, 30 + 10 + 5 + 8 + 4 + 3 + 5);
+        without_nested(&mut plans);
+        assert_eq!(
+            allocated(&plans),
+            [30 - 8 + 10 - 4, 5, 8 - 3 + 4, 3, 0],
+            "each level counts once, and of two equal paths the one that runs first keeps the size"
+        );
+        plan_sizes_sum_to(&plans, 30 + 10 + 5);
+    }
+
+    fn worktree_plan(path: &str, bytes: u64) -> Plan {
+        let worktree = Worktree {
+            repository: PathBuf::from("/h/code/repo"),
+            path: PathBuf::from(path),
+            branch: "done".to_owned(),
+            landed: worktrees::Landed::Merged,
+            caution: None,
+        };
+        let size = Size {
+            allocated: bytes,
+            unique: bytes,
+            frees: bytes,
+        };
+        Plan {
+            work: Work::Worktrees(vec![(worktree, size)]),
+            ..trash_plan("worktrees", &[])
+        }
+    }
+
+    #[test]
+    fn an_inner_plan_with_parts_is_taken_out_of_the_worktree_that_holds_it() {
+        let mut target = trash_plan("rust-target", &[("/h/w/b/target", 6)]);
+        if let Work::Trash(targets) = &mut target.work {
+            targets[0].parts = vec![PathBuf::from("/h/w/b/target/debug/deps/x")];
+        }
+        let mut plans = vec![worktree_plan("/h/w/b", 20), target.clone()];
+        without_nested(&mut plans);
+        assert_eq!(allocated(&plans), [14, 6]);
+
+        // Parts are what goes, so a plan under the folder but beside the parts keeps its size
+        let beside = trash_plan("other", &[("/h/w/b/target/release", 2)]);
+        let mut plans = vec![target, beside];
+        without_nested(&mut plans);
+        assert_eq!(allocated(&plans), [6, 2]);
+    }
+
+    #[test]
+    fn a_worktree_held_by_a_trash_target_is_taken_out_of_it() {
+        let mut plans = vec![
+            trash_plan("old-code", &[("/h/w", 50)]),
+            worktree_plan("/h/w/b", 20),
+        ];
+        without_nested(&mut plans);
+        assert_eq!(allocated(&plans), [30, 20]);
+    }
+
+    fn plan_sizes_sum_to(plans: &[Plan], total: u64) {
+        assert_eq!(allocated(plans).iter().sum::<u64>(), total, "{plans:#?}");
     }
 
     fn guard(home: &Path) -> Guard {

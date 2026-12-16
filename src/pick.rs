@@ -11,7 +11,7 @@ use std::{
 
 use crate::ui::{self, Paint};
 
-const HELP: &str = "↑↓, j k or a row number move, space ticks, a ticks all, enter takes, q quits";
+const HELP: &str = "↑↓ or j k move, space ticks, a ticks all, enter takes, q quits";
 
 const PROMPT: &str = "Take which? numbers like 1 3 5-7, all, or none";
 
@@ -37,8 +37,6 @@ pub(crate) enum Key {
     All,
     Confirm,
     Cancel,
-    /// A number typed on its own, which moves the cursor to that row, counted from 1.
-    Row(usize),
     Other,
 }
 
@@ -85,12 +83,9 @@ impl Checklist {
                 let every = self.ticked.iter().all(|tick| *tick);
                 self.ticked.fill(!every);
             }
-            Key::Row(row) if (1..=len).contains(&row) => {
-                self.cursor = row - 1;
-            }
             Key::Confirm => return Answer::Taken(self.taken()),
             Key::Cancel => return Answer::Cancelled,
-            Key::Up | Key::Down | Key::Row(_) | Key::Other => {}
+            Key::Up | Key::Down | Key::Other => {}
         }
         Answer::Open
     }
@@ -104,24 +99,15 @@ impl Checklist {
     }
 }
 
-/// The keys in some bytes from the terminal. Digits next to each other are one row number.
+/// The keys in some bytes from the terminal.
 fn decode(bytes: &[u8]) -> Vec<Key> {
     let mut keys: Vec<Key> = Vec::new();
     let mut rest = bytes;
     while let Some(&first) = rest.first() {
-        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
         let (key, used) = match rest {
             [0x1b, b'[' | b'O', b'A', ..] => (Key::Up, 3),
             [0x1b, b'[' | b'O', b'B', ..] => (Key::Down, 3),
             [0x1b, b'[' | b'O', _, ..] => (Key::Other, 3),
-            _ if digits > 0 => {
-                let number = rest.iter().take(digits).try_fold(0_usize, |number, digit| {
-                    number
-                        .checked_mul(10)?
-                        .checked_add(usize::from(digit - b'0'))
-                });
-                (number.map_or(Key::Other, Key::Row), digits)
-            }
             _ => (byte_key(first), 1),
         };
         keys.push(key);
@@ -177,7 +163,7 @@ impl Decoder {
         }
         let mut keys = decode(&typed);
         if keys.len() > 1 {
-            keys.retain(|key| matches!(key, Key::Up | Key::Down | Key::Row(_) | Key::Cancel));
+            keys.retain(|key| matches!(key, Key::Up | Key::Down | Key::Cancel));
         }
         keys
     }
@@ -598,8 +584,7 @@ mod tests {
             (b"q", Key::Cancel),
             (b"\x03", Key::Cancel),
             (b"", Key::Cancel),
-            (b"3", Key::Row(3)),
-            (b"12", Key::Row(12)),
+            (b"3", Key::Other),
             (b"\x1b[C", Key::Other),
             (b"x", Key::Other),
         ] {
@@ -609,10 +594,7 @@ mod tests {
 
     #[test]
     fn a_read_of_many_keys_only_moves_or_quits() {
-        assert_eq!(
-            feed(b"j \x1b[B3q"),
-            [Key::Down, Key::Down, Key::Row(3), Key::Cancel]
-        );
+        assert_eq!(feed(b"j \x1b[B3q"), [Key::Down, Key::Down, Key::Cancel]);
         assert_eq!(feed(b" \r"), [], "a burst must not tick or confirm");
         assert_eq!(feed(b" \x1b"), [Key::Cancel]);
     }
@@ -644,15 +626,23 @@ mod tests {
     }
 
     #[test]
-    fn a_number_moves_to_its_row() {
+    fn digits_do_nothing() {
         let mut state = Checklist::new(3);
-        assert_eq!(state.press(Key::Row(3)), Answer::Open);
+        let mut decoder = Decoder::default();
+        // One read per key as a terminal gives them, then a read of two keys
+        for bytes in [&b"1"[..], b"2", b"12", b"3"] {
+            for key in decoder.feed(bytes) {
+                assert_eq!(key, Key::Other, "{bytes:?}");
+                assert_eq!(state.press(key), Answer::Open, "{bytes:?}");
+            }
+        }
+        assert_eq!(decoder.feed(b"12"), [], "a read of many keys drops digits");
         state.press(Key::Toggle);
-        assert_eq!(state.press(Key::Row(4)), Answer::Open, "no row 4");
-        assert_eq!(state.press(Key::Row(0)), Answer::Open, "rows count from 1");
-        state.press(Key::Down);
-        state.press(Key::Toggle);
-        assert_eq!(state.press(Key::Confirm), Answer::Taken(vec![0, 2]));
+        assert_eq!(
+            state.press(Key::Confirm),
+            Answer::Taken(vec![0]),
+            "the cursor stayed on the first row"
+        );
     }
 
     #[test]

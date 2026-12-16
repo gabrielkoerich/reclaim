@@ -23,6 +23,15 @@ const STATE: &str = ".local/state/reclaim";
 pub(crate) struct Trashed<'a> {
     pub(crate) moved: Vec<&'a Path>,
     pub(crate) error: Option<String>,
+    /// The bundle that was gathered but did not reach the Trash.
+    pub(crate) left: Option<Left>,
+}
+
+/// Files gathered into a bundle in the state folder that stayed there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Left {
+    pub(crate) bundle: PathBuf,
+    pub(crate) files: usize,
 }
 
 /// Moves `paths` to the Trash for the step called `name`, and logs each one that went.
@@ -44,25 +53,28 @@ fn trash_bundle<'a>(home: &Path, name: &str, paths: &[&'a Path]) -> Trashed<'a> 
         return Trashed {
             moved: Vec::new(),
             error,
+            left: None,
         };
     }
     match move_to_trash(&[&bundle]) {
         Ok(()) => Trashed {
             moved: paths.get(..gathered).unwrap_or_default().to_vec(),
             error,
+            left: None,
         },
         Err(trash_error) => {
-            let left = format!(
-                "{trash_error}, {gathered} files are left in {}",
-                bundle.display()
-            );
+            // The report names the files left in the bundle, from `left`
             let error = match error {
-                Some(error) => format!("{error}. {left}"),
-                None => left,
+                Some(error) => format!("{error}. {trash_error}"),
+                None => trash_error,
             };
             Trashed {
                 moved: Vec::new(),
                 error: Some(error),
+                left: Some(Left {
+                    bundle,
+                    files: gathered,
+                }),
             }
         }
     }
@@ -77,6 +89,7 @@ fn trash_each<'a>(
         Ok(()) => Trashed {
             moved: paths.to_vec(),
             error: None,
+            left: None,
         },
         Err(error) => Trashed {
             moved: paths
@@ -85,6 +98,7 @@ fn trash_each<'a>(
                 .filter(|path| fs::symlink_metadata(path).is_err())
                 .collect(),
             error: Some(error),
+            left: None,
         },
     }
 }

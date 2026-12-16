@@ -4,10 +4,10 @@ mod bin;
 mod cargo;
 mod config;
 mod guard;
-mod outcome;
 mod pick;
 mod plan;
 mod pool;
+mod report;
 mod rustup;
 mod secrets;
 mod size;
@@ -31,9 +31,12 @@ use anyhow::{Context, Result, bail};
 use crate::{
     config::{Action, Consent, Step},
     guard::{Guard, Kind},
-    outcome::{Moved, Outcome, Ran, Status},
     pick::Row,
     plan::{Care, Kept, Plan, Target, Work},
+    report::{
+        Emptying, Report,
+        outcome::{Moved, Outcome, Ran, Status},
+    },
     size::{Human, Size, Tally},
     ui::{Block, Color, Paint, Spinner},
     worktrees::{Caution, Landed, Worktree},
@@ -47,8 +50,9 @@ usage: reclaim [-n | --yes] [--force] [--min SIZE] [--days N] [--empty-trash] [n
 
 Measures every step at once, then shows a checklist of the steps that have work.
 Tick the ones to take, then they run at once. Files go to the Trash.
-In the checklist: arrows, j k or a row number move, space ticks, a ticks all,
-enter takes, q quits. A paste never ticks or takes.
+In the checklist: arrows or j k move, space ticks, a ticks all, enter takes,
+q quits. A paste never ticks or takes. At the end a report says what was
+cleaned, what is in the Trash and what was not cleaned.
 Without a terminal it asks for numbers instead, such as 1 3 5-7, all or none.
 
   -n, --dry-run   print the plan and change nothing
@@ -392,6 +396,21 @@ impl Session {
             out.say(&format!("  {} {error}", self.paint.red("failed:")));
             outcome.failed(error);
         }
+
+        if let Some(left) = trashed.left {
+            out.say(&format!(
+                "  {} {} {} still in {}",
+                self.paint.red("left:"),
+                left.files,
+                if left.files == 1 {
+                    "file is"
+                } else {
+                    "files are"
+                },
+                ui::short(&left.bundle, self.guard.home())
+            ));
+            outcome.left(left);
+        }
         trashed.moved
     }
 
@@ -517,7 +536,7 @@ impl Session {
      * run after them one at a time, since a command such as `git cow cleanup` can touch the same
      * repositories as the worktrees step
      **/
-    fn run(&self, plans: &[&Plan]) -> Vec<Outcome> {
+    fn run(&self, plans: &[Plan]) -> Vec<Outcome> {
         let one = |plan: &Plan| {
             let mut out = Block::default();
             let outcome = self.execute(plan, &mut out);
@@ -544,6 +563,11 @@ impl Session {
         .flatten()
         .collect();
         outcomes.extend(serial.into_iter().map(one));
+        outcomes.sort_by_key(|outcome| {
+            plans
+                .iter()
+                .position(|plan| plan.step.name == outcome.name())
+        });
         outcomes
     }
 
@@ -564,7 +588,9 @@ impl Session {
         }
         match &plan.work {
             Work::Nothing | Work::Skipped(_) => {}
-            Work::Command(command) => outcome.ran(run_command(command, out, self.paint)),
+            Work::Command(command) => {
+                outcome.ran(run_command(command, self.guard.home(), out, self.paint));
+            }
             Work::Trash(targets) => self.trash_targets(step, targets, &mut outcome, out),
             Work::Worktrees(worktrees) => {
                 self.trash_worktrees(step, worktrees, &mut outcome, out);
@@ -691,12 +717,7 @@ impl Session {
         quiet: &[String],
         ask: impl FnOnce(&[Row], &[String]) -> Option<Vec<usize>>,
     ) -> Option<Vec<&'a Plan>> {
-        let (work, idle): (Vec<&Plan>, Vec<&Plan>) = plans.iter().partition(|plan| {
-            matches!(
-                plan.work,
-                Work::Command(_) | Work::Trash(_) | Work::Worktrees(_)
-            )
-        });
+        let (work, idle): (Vec<&Plan>, Vec<&Plan>) = plans.iter().partition(|plan| plan.has_work());
         let footer = self.footer(&idle, quiet);
         let (mut taken, asked): (Vec<&Plan>, Vec<&Plan>) = match self.mode {
             Mode::Yes => work
@@ -737,14 +758,22 @@ impl Session {
         taken.sort_by_key(|taken| plans.iter().position(|plan| ptr::eq(plan, *taken)));
         if taken.is_empty() {
             ui::say("  nothing to clean");
-            return Some(taken);
         }
-        let sizes: Vec<Size> = taken.iter().filter_map(|plan| plan.size()).collect();
+        Some(taken)
+    }
+
+    /// The line on what the picked plans take, such as `taking 3.1G from 2 steps and 1 command`.
+    /// Sizes count once where plans nest, see [`plan::without_nested`].
+    fn taking(&self, taken: &[Plan]) -> String {
+        let sizes: Vec<Size> = taken.iter().filter_map(Plan::size).collect();
         let commands = taken.len() - sizes.len();
         let mut parts: Vec<String> = Vec::new();
         match sizes.len() {
             0 => {}
-            1 => parts.push(format!("{} from 1 step", self.paint.size(sizes[0]))),
+            1 => parts.push(format!(
+                "{} from 1 step",
+                self.paint.size(sizes.into_iter().sum())
+            )),
             many => parts.push(format!(
                 "{} from {many} steps",
                 self.paint.size(sizes.into_iter().sum())
@@ -755,12 +784,7 @@ impl Session {
             1 => parts.push("1 command".to_owned()),
             many => parts.push(format!("{many} commands")),
         }
-        ui::say(&format!(
-            "{} {}",
-            self.paint.bold("taking"),
-            parts.join(" and ")
-        ));
-        Some(taken)
+        format!("{} {}", self.paint.bold("taking"), parts.join(" and "))
     }
 }
 
@@ -790,9 +814,16 @@ fn moved_targets(targets: &[&Target], moved: &HashSet<&Path>) -> Vec<Moved> {
     found
 }
 
-/// Runs a command with its output held back for the block of its step.
-fn run_command(command: &str, out: &mut Block, paint: Paint) -> Ran {
-    let output = Command::new("sh")
+/// Runs a command with its output held back for the block of its step, and reads the free space
+/// of the volume that holds `home` around it.
+fn run_command(command: &str, home: &Path, out: &mut Block, paint: Paint) -> Ran {
+    run_in("sh", command, home, out, paint)
+}
+
+/// [`run_command`] with the shell to run it in, so a test can name one that cannot start.
+fn run_in(shell: &str, command: &str, home: &Path, out: &mut Block, paint: Paint) -> Ran {
+    let before = volume::free_bytes(home);
+    let output = Command::new(shell)
         .args(["-c", command])
         .stdin(Stdio::null())
         .output();
@@ -809,18 +840,28 @@ fn run_command(command: &str, out: &mut Block, paint: Paint) -> Ran {
                 Status::Failed(output.status.to_string())
             }
         }
-        Err(error) => Status::Failed(error.to_string()),
+        Err(error) => Status::NotStarted(error.to_string()),
     };
-    if let Status::Failed(why) = &status {
-        out.say(&format!("  {} {command} ({why})", paint.red("failed:")));
+    match &status {
+        Status::Succeeded => {}
+        Status::Failed(why) | Status::NotStarted(why) => {
+            out.say(&format!("  {} {command} ({why})", paint.red("failed:")));
+        }
     }
+    // A command that never started changed nothing, so it has no change to show
+    let free = match status {
+        Status::NotStarted(_) => None,
+        Status::Succeeded | Status::Failed(_) => before.zip(volume::free_bytes(home)),
+    };
     Ran {
         command: command.to_owned(),
         status,
+        free,
     }
 }
 
-fn empty_trash(paint: Paint) {
+/// Empties the Trash through Finder, and says whether it worked.
+fn empty_trash(paint: Paint) -> bool {
     let script = r#"tell application "Finder" to empty trash"#;
     let emptied = Command::new("osascript")
         .args(["-e", script])
@@ -832,6 +873,15 @@ fn empty_trash(paint: Paint) {
             paint.red("failed:")
         ));
     }
+    emptied
+}
+
+/// What the Trash in the home folder holds, as `du` counts it. `None` when it cannot be listed,
+/// as macOS refuses without Full Disk Access
+fn trash_size(home: &Path) -> Option<u64> {
+    let trash = home.join(".Trash");
+    fs::read_dir(&trash).ok()?;
+    Some(Tally::of(&trash).size().allocated)
 }
 
 fn list(steps: &[Step], guard: &Guard, paint: Paint) {
@@ -989,6 +1039,28 @@ fn walk_rank(action: &Action) -> u8 {
     }
 }
 
+/// Prints what each plan would do, and changes nothing.
+fn dry_run(plans: &[Plan], session: &Session) {
+    let (home, paint) = (session.guard.home(), session.paint);
+    ui::say(&format!("\n{}", paint.title("Reclaiming")));
+    if plans.is_empty() {
+        ui::say("  nothing to clean");
+    }
+    for plan in plans {
+        let mut out = Block::default();
+        session.show(plan, &mut out);
+        out.print();
+    }
+    ui::say("");
+    let note = paint.dim("Dry run, nothing changed.");
+    ui::say(&format!(
+        "{} {}. {note}",
+        paint.bold("free space:"),
+        paint.green(&free_text(home))
+    ));
+    say_held(home, paint);
+}
+
 fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     let mut steps = select(steps, &request.names, request.care == Care::Force)?;
     if let Some(days) = request.days {
@@ -1005,7 +1077,7 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     }
     let paint = session.paint;
     let home = session.guard.home();
-    let before = free_text(home);
+    let before = volume::free_bytes(home);
     let now = SystemTime::now();
 
     let names = steps.iter().map(|step| step.name.clone()).collect();
@@ -1039,23 +1111,7 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     });
 
     if session.mode == Mode::DryRun {
-        ui::say(&format!("\n{}", paint.title("Reclaiming")));
-        if plans.is_empty() {
-            ui::say("  nothing to clean");
-        }
-        for plan in &plans {
-            let mut out = Block::default();
-            session.show(plan, &mut out);
-            out.print();
-        }
-        ui::say("");
-        let note = paint.dim("Dry run, nothing changed.");
-        ui::say(&format!(
-            "{} {}. {note}",
-            paint.bold("free space:"),
-            paint.green(&before)
-        ));
-        say_held(home, paint);
+        dry_run(&plans, session);
         return Ok(());
     }
 
@@ -1065,26 +1121,46 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
         ui::say("Quit, nothing changed.");
         return Ok(());
     };
-    let outcomes = session.run(&taken);
+    let unticked: Vec<&Plan> = plans
+        .iter()
+        .filter(|plan| plan.has_work() && !taken.iter().any(|taken| ptr::eq(*taken, *plan)))
+        .collect();
+    let idle: Vec<&Plan> = plans.iter().filter(|plan| !plan.has_work()).collect();
+    let taken: Vec<Plan> = taken.into_iter().cloned().collect();
+    if !taken.is_empty() {
+        let mut counted = taken.clone();
+        plan::without_nested(&mut counted);
+        ui::say(&session.taking(&counted));
+    }
+    let mut outcomes = session.run(&taken);
+    report::count_once(&mut outcomes, &taken);
+    let unticked = report::still_unticked(&unticked, &outcomes, &taken);
 
     // Always a question: the Trash also holds what the user put there
+    let mut emptying = Emptying::NotAsked;
     if request.trash == Trash::Empty {
         let items = fs::read_dir(home.join(".Trash")).map_or(0, Iterator::count);
         let what = format!("empty the Trash for good, all {items} items in it");
-        if ui::confirm(&what, &session.tty, paint) {
-            empty_trash(paint);
-        }
+        emptying = if ui::confirm(&what, &session.tty, paint) && empty_trash(paint) {
+            Emptying::Done
+        } else {
+            Emptying::NotDone
+        };
     }
 
+    let report = Report {
+        taken: &taken,
+        outcomes: &outcomes,
+        unticked: &unticked,
+        idle: &idle,
+        quiet: &quiet,
+        trash: trash_size(home),
+        emptying,
+        free: (before, volume::free_bytes(home)),
+    };
     ui::say("");
-    ui::say(&Outcome::tally(&outcomes, paint));
-    ui::say(&format!(
-        "{} {before} before, {} now",
-        paint.bold("free space:"),
-        paint.green(&free_text(home))
-    ));
-    if request.trash == Trash::Keep {
-        ui::say("Empty the Trash to release what was moved there, or pass --empty-trash.");
+    for line in report::render(&report, home, paint) {
+        ui::say(&line);
     }
     say_held(home, paint);
     Ok(())
@@ -1334,6 +1410,69 @@ mod tests {
             .choose(&plans, &[], |_, _| Some(Vec::new()))
             .unwrap();
         assert!(taken.is_empty(), "nothing ticked took a step");
+    }
+
+    #[test]
+    fn the_taking_line_counts_nested_plans_once() {
+        let size = |bytes: u64| Size {
+            allocated: bytes,
+            unique: bytes,
+            frees: bytes,
+        };
+        let target = |path: &str, bytes: u64| Target {
+            path: PathBuf::from(path),
+            size: size(bytes),
+            secret: None,
+            parts: Vec::new(),
+        };
+        let mut taken = vec![
+            Plan {
+                step: step("claude-jobs", None, Consent::Default),
+                work: Work::Trash(vec![target("/h/.claude/jobs/a", 3 * 1024 * 1024)]),
+                kept: Vec::new(),
+            },
+            Plan {
+                step: step("claude-job-tmp", None, Consent::Default),
+                work: Work::Trash(vec![target("/h/.claude/jobs/a/tmp", 2 * 1024 * 1024)]),
+                kept: Vec::new(),
+            },
+            command_plans().swap_remove(0),
+        ];
+        let session = session(Mode::Ask);
+        assert_eq!(
+            session.taking(&taken),
+            "taking 5.0M from 2 steps and 1 command",
+            "the plans as measured count the inner files twice"
+        );
+        plan::without_nested(&mut taken);
+        assert_eq!(
+            session.taking(&taken),
+            "taking 3.0M from 2 steps and 1 command"
+        );
+    }
+
+    #[test]
+    fn a_command_that_cannot_start_shows_no_change_of_free_space() {
+        let home = env::temp_dir();
+        let paint = Paint(Color::Off);
+        let mut out = Block::default();
+        let ran = run_in("/nonexistent/sh", "true", &home, &mut out, paint);
+        assert!(matches!(ran.status, Status::NotStarted(_)), "{ran:?}");
+        assert_eq!(ran.free, None, "it never ran");
+        assert!(
+            out.lines().iter().any(|line| line.contains("failed: true")),
+            "the failure is printed"
+        );
+
+        let mut out = Block::default();
+        let ran = run_in("sh", "exit 3", &home, &mut out, paint);
+        assert_eq!(ran.status, Status::Failed("exit status: 3".to_owned()));
+        assert!(
+            ran.free.is_some(),
+            "a command that ran has a change: {ran:?}"
+        );
+        let ran = run_command("true", &home, &mut Block::default(), paint);
+        assert_eq!(ran.status, Status::Succeeded);
     }
 
     #[test]
