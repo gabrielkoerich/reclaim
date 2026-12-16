@@ -63,13 +63,10 @@ fn trash_bundle<'a>(home: &Path, name: &str, paths: &[&'a Path]) -> Trashed<'a> 
             left: None,
         },
         Err(trash_error) => {
-            let left = format!(
-                "{trash_error}, {gathered} files are left in {}",
-                bundle.display()
-            );
+            // The report names the files left in the bundle, from `left`
             let error = match error {
-                Some(error) => format!("{error}. {left}"),
-                None => left,
+                Some(error) => format!("{error}. {trash_error}"),
+                None => trash_error,
             };
             Trashed {
                 moved: Vec::new(),

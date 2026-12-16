@@ -53,7 +53,8 @@ struct Line {
 }
 
 /// The moves of each outcome as [`plan::taken_out`] reads them. A target that went in part
-/// adds no size, as [`Outcome::moved_size`] does not count it
+/// adds no size, as [`Outcome::moved_size`] does not count it, so in a chain of three the
+/// outer one takes what it held
 fn moves<'a>(outcomes: &'a [Outcome], taken: &'a [Plan]) -> Vec<Going<'a>> {
     let mut found: Vec<Going<'a>> = Vec::new();
     for (index, outcome) in outcomes.iter().enumerate() {
@@ -66,16 +67,17 @@ fn moves<'a>(outcomes: &'a [Outcome], taken: &'a [Plan]) -> Vec<Going<'a>> {
             })
             .unwrap_or_default();
         for moved in outcome.moves() {
+            // Which parts went is not recorded, so a part move holds nothing
+            if moved.items < moved.total {
+                found.push((index, &*moved.path, Vec::new(), Size::default()));
+                continue;
+            }
+
             let going = targets
                 .iter()
                 .find(|target| target.path == moved.path)
                 .map_or_else(|| vec![&*moved.path], plan::going);
-            let size = if moved.items == moved.total {
-                moved.size
-            } else {
-                Size::default()
-            };
-            found.push((index, &*moved.path, going, size));
+            found.push((index, &*moved.path, going, moved.size));
         }
     }
     found
@@ -101,6 +103,32 @@ pub(crate) fn count_once(outcomes: &mut [Outcome], taken: &[Plan]) {
     }
 }
 
+/// The paths that went to the Trash in this run.
+struct Gone<'a>(Vec<&'a Path>);
+
+impl<'a> Gone<'a> {
+    fn new(outcomes: &'a [Outcome], taken: &'a [Plan]) -> Self {
+        let paths = moves(outcomes, taken)
+            .into_iter()
+            .flat_map(|(_, _, going, _)| going)
+            .collect();
+        Self(paths)
+    }
+
+    /// Whether `path` is or is under a path that went.
+    fn holds(&self, path: &Path) -> bool {
+        self.0.iter().any(|moved| path.starts_with(moved))
+    }
+
+    /// The kept items that are still there.
+    fn stayed<'k>(&self, kept: impl IntoIterator<Item = &'k Kept>) -> Vec<Kept> {
+        kept.into_iter()
+            .filter(|kept| !self.holds(&kept.path))
+            .cloned()
+            .collect()
+    }
+}
+
 /// The unticked plans less every target and kept item under a path that a ticked plan moved.
 /// A plan with nothing left to move is dropped
 pub(crate) fn still_unticked(
@@ -108,12 +136,8 @@ pub(crate) fn still_unticked(
     outcomes: &[Outcome],
     taken: &[Plan],
 ) -> Vec<Plan> {
-    let entries = moves(outcomes, taken);
-    let gone: Vec<&Path> = entries
-        .iter()
-        .flat_map(|(_, _, going, _)| going.iter().copied())
-        .collect();
-    let is_gone = |path: &Path| gone.iter().any(|moved| path.starts_with(moved));
+    let gone = Gone::new(outcomes, taken);
+    let is_gone = |path: &Path| gone.holds(path);
     let mut left: Vec<Plan> = Vec::new();
     for plan in unticked {
         let mut plan = (*plan).clone();
@@ -285,8 +309,10 @@ fn not_cleaned(report: &Report<'_>, home: &Path, paint: Paint) -> Vec<String> {
         })
         .collect();
     lines.extend(table(&rows, paint));
+    // A kept path can still go with a step that holds it, as the worktrees step takes a target
+    let gone = Gone::new(report.outcomes, report.taken);
     for plan in report.unticked.iter().chain(report.idle.iter().copied()) {
-        lines.extend(kept(&plan.step.name, &plan.kept, home, paint));
+        lines.extend(kept(&plan.step.name, &gone.stayed(&plan.kept), home, paint));
     }
     for outcome in report.outcomes {
         let name = outcome.name();
@@ -296,7 +322,7 @@ fn not_cleaned(report: &Report<'_>, home: &Path, paint: Paint) -> Vec<String> {
             .find(|plan| plan.step.name == name)
             .map(|plan| plan.kept.as_slice())
             .unwrap_or_default();
-        let every: Vec<Kept> = planned.iter().chain(outcome.keeps()).cloned().collect();
+        let every = gone.stayed(planned.iter().chain(outcome.keeps()));
         lines.extend(kept(name, &every, home, paint));
         for error in outcome.errors() {
             lines.push(format!(
@@ -880,5 +906,116 @@ mod tests {
         let lines = render_plain(&report(&taken, &outcomes));
         assert!(lines.contains(&"  cache  1.0G".to_owned()), "{lines:#?}");
         assert!(lines.contains(&"  total  1.0G".to_owned()), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_kept_item_under_a_path_another_step_moved_is_not_listed() {
+        let worktree = "/Users/someone/.worktrees/x";
+        let taken = [
+            plan(
+                "rust-target",
+                Work::Trash(vec![target("/Users/someone/code/y/target", GIGABYTE)]),
+                vec![kept_item(
+                    "/Users/someone/.worktrees/x/target",
+                    "a build is running in it",
+                )],
+            ),
+            plan("worktrees", Work::Trash(Vec::new()), Vec::new()),
+        ];
+        let mut cargo = Outcome::new("rust-target");
+        cargo.moved(moved("/Users/someone/code/y/target", flat(GIGABYTE), 1));
+        cargo.kept(kept_item(
+            "/Users/someone/.worktrees/x/other/target",
+            "a build is running in it",
+        ));
+        cargo.kept(kept_item(
+            "/Users/someone/code/z/target",
+            "a build is running in it",
+        ));
+        let mut worktrees = Outcome::new("worktrees");
+        worktrees.moved(moved(worktree, flat(2 * GIGABYTE), 1));
+        let outcomes = [cargo, worktrees];
+        let idle = plan(
+            "claude-sessions",
+            Work::Nothing,
+            vec![kept_item(
+                "/Users/someone/.worktrees/x/.claude/session",
+                "an app has it open",
+            )],
+        );
+        let idle = [&idle];
+        let report = Report {
+            idle: &idle,
+            ..report(&taken, &outcomes)
+        };
+        let kept: Vec<String> = render_plain(&report)
+            .into_iter()
+            .filter(|line| line.starts_with("  kept"))
+            .collect();
+        assert_eq!(
+            kept,
+            ["  kept rust-target ~/code/z/target: a build is running in it"],
+            "the plan time, run time and idle items under the worktree went with it"
+        );
+    }
+
+    #[test]
+    fn a_part_move_holds_none_of_its_parts() {
+        let parts = Target {
+            parts: vec![
+                PathBuf::from("/h/target/debug/a"),
+                PathBuf::from("/h/target/debug/b"),
+            ],
+            ..target("/h/target", 2 * GIGABYTE)
+        };
+        let taken = [plan("rust-target", Work::Trash(vec![parts]), Vec::new())];
+        let mut cargo = Outcome::new("rust-target");
+        cargo.moved(Moved {
+            total: 2,
+            ..moved("/h/target", flat(2 * GIGABYTE), 1)
+        });
+        let outcomes = [cargo];
+        let other = plan(
+            "deep",
+            Work::Trash(vec![target("/h/target/debug/b/x", GIGABYTE)]),
+            vec![kept_item("/h/target/debug/a/y", "an app has it open")],
+        );
+        let left = still_unticked(&[&other], &outcomes, &taken);
+        assert_eq!(left.len(), 1, "b may have stayed: {left:#?}");
+        assert_eq!(left[0].kept.len(), 1, "a may have stayed");
+    }
+
+    #[test]
+    fn a_chain_of_three_with_a_part_move_in_the_middle_counts_once() {
+        let inner = target("/h/c/b/a", GIGABYTE);
+        let middle = Target {
+            parts: vec![PathBuf::from("/h/c/b/a"), PathBuf::from("/h/c/b/z")],
+            ..target("/h/c/b", 2 * GIGABYTE)
+        };
+        let taken = [
+            plan("inner", Work::Trash(vec![inner]), Vec::new()),
+            plan("middle", Work::Trash(vec![middle]), Vec::new()),
+            plan(
+                "outer",
+                Work::Trash(vec![target("/h/c", 5 * GIGABYTE)]),
+                Vec::new(),
+            ),
+        ];
+        let mut a = Outcome::new("inner");
+        a.moved(moved("/h/c/b/a", flat(GIGABYTE), 1));
+        let mut b = Outcome::new("middle");
+        b.moved(Moved {
+            total: 2,
+            ..moved("/h/c/b", flat(2 * GIGABYTE), 1)
+        });
+        let mut c = Outcome::new("outer");
+        c.moved(moved("/h/c", flat(5 * GIGABYTE), 1));
+        let mut outcomes = [a, b, c];
+        count_once(&mut outcomes, &taken);
+        let sizes: Vec<u64> = outcomes
+            .iter()
+            .map(|outcome| outcome.moved_size().allocated)
+            .collect();
+        assert_eq!(sizes, [GIGABYTE, 0, 4 * GIGABYTE], "5.0G in all");
     }
 }

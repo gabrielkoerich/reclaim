@@ -398,6 +398,12 @@ impl Session {
         }
 
         if let Some(left) = trashed.left {
+            out.say(&format!(
+                "  {} {} files are still in {}",
+                self.paint.red("left:"),
+                left.files,
+                ui::short(&left.bundle, self.guard.home())
+            ));
             outcome.left(left);
         }
         trashed.moved
