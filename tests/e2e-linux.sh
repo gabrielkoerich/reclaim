@@ -66,6 +66,10 @@ if grep -qE 'xcode-derived-data|library-caches|mac-thing' "$out/list"; then
     fail "--list shows a macOS step"
 fi
 
+echo "== a relative XDG_CONFIG_HOME still reads ~/.config"
+XDG_CONFIG_HOME=relative "$bin" --list >"$out/relative-config"
+has relative-config go-mod
+
 echo "== naming a macOS step is an error"
 if "$bin" -n xcode 2>"$out/xcode"; then
     fail "xcode ran on Linux"
@@ -107,7 +111,7 @@ xc="$HOME/.xc"
 fake "$xc/thumbnails/normal/a.png" 65536
 fake "$HOME/.cache/thumbnails/normal/b.png" 65536
 fake "$xc/ms-playwright/chromium-1/chrome" 1048576
-fake "$HOME/.cache/yarn/v6/pkg/index.js" 4096
+fake "$xc/yarn/v6/pkg/index.js" 4096
 fake "$xc/mozilla/firefox/abc.default/cache2/entries/1" 65536
 fake "$HOME/.mozilla/firefox/abc.default/places.sqlite" 4096
 XDG_CACHE_HOME="$xc" "$bin" --list >"$out/linux-list"
@@ -176,6 +180,9 @@ fake "$HOME/.cache/opencode/again" 4096
 (cd "$root/cwd" && XDG_DATA_HOME=rel "$bin" --yes opencode-cache >"$out/relative" 2>&1) || true
 has relative "XDG_DATA_HOME is rel, not an absolute path"
 has relative "reclaim refuses the Trash: XDG_DATA_HOME is rel"
+if grep -qF -- "--empty-trash" "$out/relative"; then
+    fail "a refused Trash suggests --empty-trash"
+fi
 [ -e "$HOME/.cache/opencode/again" ] || fail "a relative XDG_DATA_HOME still trashed"
 printf 'y\n' | XDG_DATA_HOME=/ RECLAIM_TTY=/dev/stdin "$bin" --empty-trash puppeteer >"$out/root" 2>&1 || true
 has root "the Trash /Trash is not in the home folder"

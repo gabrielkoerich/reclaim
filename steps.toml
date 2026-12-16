@@ -8,9 +8,9 @@
 #   run        a shell command
 #   paths      globs moved to the Trash, ~ is the home folder. As in a shell, * skips a name
 #              that starts with a dot, so a hidden folder is matched only when it is named.
-#              A path can start with $XDG_CACHE_HOME, $XDG_DATA_HOME or $XDG_STATE_HOME, which
-#              are ~/.cache, ~/.local/share and ~/.local/state when unset or not absolute. Use
-#              them only for a tool that follows them
+#              A path can start with $XDG_CACHE_HOME, $XDG_DATA_HOME, $XDG_STATE_HOME or
+#              $GRADLE_USER_HOME, which are ~/.cache, ~/.local/share, ~/.local/state and
+#              ~/.gradle when unset or not absolute. Use them only for a tool that follows them
 #   worktrees  folders to look for git repositories in, up to three levels down. Worktrees on
 #              a branch that is merged or squashed into the default branch go to the Trash,
 #              unless they have changes, are locked or are detached. The branch stays.
@@ -63,8 +63,8 @@ group = "caches"
 needs = "go"
 run = "go clean -cache"
 
-# The folder, not pip3 cache purge, which needs pip3 on PATH. A pip of uv, pyenv or a venv fills
-# the same cache
+# The folder, not pip3 cache purge, which needs pip3 on PATH. pip in a venv or from pyenv fills
+# this cache too, uv pip has its own in the uv step
 
 [[step]]
 name = "pip"
@@ -108,7 +108,7 @@ name = "library-caches"
 os = "macos"
 group = "library"
 consent = "always-ask"
-note = "downloads of developer tools, each tool fetches them again"
+note = "downloads of developer tools, each tool fetches them again, Playwright and Cypress on playwright install or cypress install"
 paths = [
     "~/Library/Caches/colima",
     "~/Library/Caches/org.swift.swiftpm",
@@ -161,11 +161,11 @@ name = "dev-caches"
 os = "linux"
 group = "caches"
 consent = "always-ask"
-note = "downloads of developer tools, each tool fetches them again"
+note = "downloads of developer tools, each tool fetches them again, Playwright and Cypress on playwright install or cypress install"
 paths = [
     "$XDG_CACHE_HOME/colima",
     "$XDG_CACHE_HOME/org.swift.swiftpm",
-    "~/.cache/yarn",
+    "$XDG_CACHE_HOME/yarn",
     "$XDG_CACHE_HOME/ms-playwright",
     "$XDG_CACHE_HOME/Cypress",
     "$XDG_CACHE_HOME/electron",
@@ -174,7 +174,7 @@ paths = [
 ]
 
 # The browsers keep their profiles in ~/.config and ~/.mozilla, only the cache folders go. A
-# browser on Linux runs as chrome, chromium, brave or firefox, so these name those processes.
+# browser on Linux runs as chrome, chromium, brave or firefox, so these name those processes
 
 [[step]]
 name = "brave-cache"
@@ -198,14 +198,14 @@ paths = [
     "$XDG_CACHE_HOME/google-chrome-unstable",
 ]
 
-# The snap of Chromium runs as chrome
+# The snap of Chromium runs as chrome, and older Ubuntu packages as chromium-browse
 
 [[step]]
 name = "chromium-cache"
 os = "linux"
 group = "browsers"
 consent = "always-ask"
-check = "pgrep -x 'chromium|chrome'; [ $? -eq 1 ]"
+check = "pgrep -x 'chromium|chromium-browse|chrome'; [ $? -eq 1 ]"
 skipped = "Chromium is open"
 paths = ["$XDG_CACHE_HOME/chromium"]
 
@@ -228,7 +228,7 @@ paths = ["$XDG_CACHE_HOME/thumbnails"]
 note = "previews of pictures and videos, the file manager makes them again"
 
 # Nothing here needs root, as reclaim refuses to run as root. apt, dnf, snap and the journal are
-# left to their own tools.
+# left to their own tools
 
 [[step]]
 name = "flatpak"
@@ -299,16 +299,16 @@ check = "podman info"
 run = "podman image prune -f"
 note = "dangling images, containers and volumes stay"
 
-# Gradle prunes what it has not used in a month by itself. What is left is in use, so this takes all
-# of it, and only when named. A daemon holds the caches open, the [o] keeps pgrep off the shell.
+# Gradle prunes what it has not used in a month itself, so this takes all of it and only when named.
+# A daemon holds the caches open, the [o] keeps pgrep from matching its own shell
 
 [[step]]
 name = "gradle"
 consent = "opt-in"
 check = "pgrep -f '[o]rg.gradle.launcher.daemon'; [ $? -eq 1 ]"
 skipped = "a Gradle daemon runs, gradle --stop ends it"
-paths = ["~/.gradle/caches"]
-note = "every download and build cache of Gradle, the next build fetches them again"
+paths = ["$GRADLE_USER_HOME/caches"]
+note = "every download and build cache of Gradle, the next build fetches them again, but not an artifact whose repository is gone"
 
 # Build output of cargo, in every target folder up to six levels under a code folder. A unit is one
 # crate compiled with one set of features and flags, and cargo keeps every one it ever built. What
