@@ -130,6 +130,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
         names: Vec::new(),
     };
     let mut list = false;
+    let (mut dry_run, mut yes) = (false, false);
     let mut args = args.into_iter().peekable();
     if args.next_if(|arg| arg == "du").is_some() {
         return parse_du(args);
@@ -142,9 +143,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Request::Help),
             "-V" | "--version" => return Ok(Request::Version),
-            "-n" | "--dry-run" => clean.mode = Mode::DryRun,
-            "-y" | "--yes" => clean.mode = Mode::Yes,
-            "--ask" => clean.mode = Mode::Ask,
+            "-n" | "--dry-run" => dry_run = true,
+            "-y" | "--yes" => yes = true,
+            "--ask" => (dry_run, yes) = (false, false),
             "-f" | "--force" => clean.care = Care::Force,
             "--empty-trash" => clean.trash = Trash::Empty,
             "--list" => list = true,
@@ -164,6 +165,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
             _ => clean.names.push(arg),
         }
     }
+    clean.mode = match (dry_run, yes) {
+        (true, true) => bail!("use one of -n and --yes"),
+        (true, false) => Mode::DryRun,
+        (false, true) => Mode::Yes,
+        (false, false) => Mode::Ask,
+    };
     Ok(if list {
         Request::List
     } else {
@@ -865,6 +872,18 @@ mod tests {
         assert!(parse_args(args("--bogus")).is_err());
         assert!(parse_args(args("--min")).is_err());
         assert!(parse_args(args("--min big")).is_err());
+    }
+
+    #[test]
+    fn a_dry_run_and_yes_cannot_go_together() {
+        for text in ["-n -y", "--yes --dry-run", "-y caches -n"] {
+            let error = parse_args(args(text)).unwrap_err();
+            assert_eq!(error.to_string(), "use one of -n and --yes", "{text}");
+        }
+        let Request::Clean(clean) = parse_args(args("-y")).unwrap() else {
+            panic!("expected a clean request");
+        };
+        assert_eq!(clean.mode, Mode::Yes);
     }
 
     #[test]
