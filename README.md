@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/gabrielkoerich/reclaim/actions/workflows/ci.yml/badge.svg)](https://github.com/gabrielkoerich/reclaim/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/gabrielkoerich/reclaim)](https://github.com/gabrielkoerich/reclaim/releases/latest) [![Homebrew](https://img.shields.io/badge/homebrew-gabrielkoerich%2Ftap-orange)](https://github.com/gabrielkoerich/homebrew-tap) [![crates.io](https://img.shields.io/crates/v/reclaim-cli)](https://crates.io/crates/reclaim-cli) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-Frees disk space on a developer Mac and shows how much each step really frees.
+Frees disk space on a developer Mac or Linux machine and shows how much each step really frees.
 
-`du` and Finder count a copy-on-write clone at its full size. With git worktrees cloned from a template, a folder can show 950 GB on a 926 GB disk. reclaim asks APFS which blocks are shared, so the number it prints is the space you get back.
+`du` and Finder count a copy-on-write clone at its full size. With git worktrees cloned from a template, a folder can show 950 GB on a 926 GB disk. reclaim asks APFS, or btrfs and XFS on Linux, which blocks are shared, so the number it prints is the space you get back.
 
 ## Install
 
@@ -18,7 +18,7 @@ Or with cargo. The crate is `reclaim-cli` and the command is `reclaim`:
 cargo install reclaim-cli
 ```
 
-macOS only for now. Homebrew installs a prebuilt binary for Apple silicon or Intel, so it needs no Rust.
+On macOS, Homebrew installs a prebuilt binary for Apple silicon or Intel, so it needs no Rust. On Linux, install it with cargo.
 
 ## Clean
 
@@ -43,7 +43,7 @@ Without a terminal, the checklist is a typed prompt that takes numbers such as `
 
 With `--yes`, every step runs without the checklist, except the always-ask steps and the forced ones, which still need a tick. `-n` and `--yes` together are an error.
 
-Files go to the Trash. Add `--empty-trash` to empty it at the end. A command step, such as `brew cleanup`, runs with its output held until it ends.
+Files go to the Trash: `~/.Trash` on macOS, and the freedesktop Trash on Linux, `$XDG_DATA_HOME/Trash` or `~/.local/share/Trash` by default. A path on another mount goes to a `.Trash-$uid` folder at the top of that mount. Add `--empty-trash` to empty it at the end. On macOS Finder empties it, on Linux reclaim deletes what is in the home Trash and leaves the Trash of other mounts. A command step, such as `brew cleanup`, runs with its output held until it ends.
 
 At the end, a report shows what was cleaned, what is in the Trash and what was not cleaned:
 
@@ -57,7 +57,7 @@ Cleaned
 In the Trash
   rust-target  27 items  18.0G (frees 3.0G)
   npm            1 item  1.0G
-  The Trash holds 5.0G now. The space comes back only when it is emptied, or pass --empty-trash.
+  The Trash in ~/.Trash holds 5.0G now. The space comes back only when it is emptied, or pass --empty-trash.
 Not cleaned
   claude-sessions  not ticked  2.0G
   kept rust-target ~/code/y/target: a build is running in it
@@ -67,7 +67,7 @@ Not cleaned
 free space: 100.0G before, 103.0G now
 ```
 
-A step that moves files shows what it frees. A command step shows the change of free space while it ran, as "about", since other processes write to the disk too. The Trash size counts what `du` counts, and is unknown when macOS refuses to list `~/.Trash` without Full Disk Access. After `--empty-trash` empties it, the middle section is headed "Emptied from the Trash". A step that you did not tick, but whose files a ticked step moved, is not listed under Not cleaned. A `-n` dry run prints the plan, not the report.
+A step that moves files shows what it frees. A command step shows the change of free space while it ran, as "about", since other processes write to the disk too. The Trash size counts what `du` counts, and is unknown when macOS refuses to list `~/.Trash` without Full Disk Access. On Linux with no desktop, that is with none of `DISPLAY`, `WAYLAND_DISPLAY` and `XDG_CURRENT_DESKTOP` set, the report adds that nothing empties the Trash on its own there. After `--empty-trash` empties it, the middle section is headed "Emptied from the Trash". A step that you did not tick, but whose files a ticked step moved, is not listed under Not cleaned. A `-n` dry run prints the plan, not the report.
 
 The built-in steps cover:
 
@@ -85,7 +85,7 @@ Apple's own caches, such as CloudKit, are never touched. More than 50 files from
 
 A size such as `18.2G (frees 3.1G)` means clones elsewhere keep the other 15.1 GB.
 
-After the report, reclaim prints how much more macOS can purge by itself, and how many Time Machine local snapshots still hold deleted files.
+On macOS, after the report, reclaim prints how much more macOS can purge by itself, and how many Time Machine local snapshots still hold deleted files.
 
 ## Cargo build output
 
@@ -144,6 +144,8 @@ needs = "pnpm"
 run = "pnpm store prune"
 ```
 
+A step with `os = "macos"` or `os = "linux"` applies only on that system. On any other it is not listed in `--list`, the checklist or `-n`, a group leaves it out, and naming it is an error. The built-in steps for Xcode, the simulators and `~/Library` are macOS only.
+
 A step does one of three things:
 
 | Key | What it does |
@@ -164,7 +166,11 @@ An entry of `protect` can be a glob, such as `~/work/*/data`. It protects the fo
 
 ## How the sizes work
 
-reclaim reads the clone id and the clone count of each file from APFS. Clones of one file share an id, so their blocks count once in `real`. They count in `frees` only when every clone is inside the folder you measure.
+On macOS, reclaim reads the clone id and the clone count of each file from APFS. Clones of one file share an id, so their blocks count once in `real`. They count in `frees` only when every clone is inside the folder you measure.
+
+On Linux, reclaim asks for the extents of each file of 64K or more with FIEMAP. Extents flagged shared, by a btrfs or XFS reflink or a btrfs snapshot, count as shared. Clones of one file start with the same shared extent, so their blocks count once in `real`. The filesystem does not say how many files share an extent, so a shared extent never counts in `frees`, even when every clone is inside the folder. ext4 shares nothing, so there all three sizes agree.
+
+A walk never leaves the filesystem it starts on. A network or FUSE mount in the home folder, such as sshfs, rclone, onedriver or gvfs, would download every file it lists. `reclaim du` lists such a folder as "another filesystem, not walked". Name the mount itself to measure it.
 
 ## Limits
 
@@ -172,6 +178,7 @@ reclaim reads the clone id and the clone count of each file from APFS. Clones of
 - A clone that was edited after cloning counts only its own blocks, so `frees` can be lower than the truth.
 - Large folders are slow: ten million files take minutes.
 - An iCloud folder that is not downloaded counts as empty. Listing one would make macOS download it.
+- On Linux, a path on another mount whose top folder you cannot write is copied into the home Trash, which frees nothing on the home volume until the Trash is emptied.
 - A toolchain you only use as `cargo +name` has no pin file, so `rustup-toolchains` offers it.
 
 ## Safety
