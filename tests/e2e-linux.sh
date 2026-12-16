@@ -1,6 +1,7 @@
 #!/bin/sh
 # Cleans fake caches in a throwaway home on Linux and checks they land in the freedesktop Trash
-# usage: tests/e2e-linux.sh path/to/reclaim
+# usage: tests/e2e-linux.sh path/to/reclaim, a debug build as only that reads RECLAIM_TTY
+# With sudo it also mounts a tmpfs inside a cache and inside the Trash
 set -eu
 
 bin=$(realpath "$1")
@@ -122,5 +123,50 @@ fake "$HOME/.cache/puppeteer/again" 4096
 printf 'n\n' | RECLAIM_TTY=/dev/stdin "$bin" --empty-trash puppeteer >"$out/keep" 2>&1
 has keep "In the Trash"
 [ -e "$trash/files/puppeteer" ] || fail "a no emptied the Trash"
+
+echo "== an XDG_DATA_HOME that is relative or outside home is refused"
+mkdir -p "$root/cwd/rel/Trash/files/victim"
+fake "$HOME/.cache/opencode/again" 4096
+(cd "$root/cwd" && XDG_DATA_HOME=rel "$bin" --yes opencode-cache >"$out/relative" 2>&1) || true
+has relative "XDG_DATA_HOME is rel, not an absolute path"
+[ -e "$HOME/.cache/opencode/again" ] || fail "a relative XDG_DATA_HOME still trashed"
+printf 'y\n' | XDG_DATA_HOME=/ RECLAIM_TTY=/dev/stdin "$bin" --empty-trash puppeteer >"$out/root" 2>&1 || true
+has root "the Trash /Trash is not in the home folder"
+[ -d "$root/cwd/rel/Trash/files/victim" ] || fail "the victim went"
+
+if sudo -n true 2>/dev/null; then
+    echo "== a cache that holds a mount stays"
+    old="$HOME/.cache/agecache/old"
+    mkdir -p "$old/data"
+    sudo mount -t tmpfs -o size=8m tmpfs "$old/data"
+    sudo chown "$(id -u)" "$old/data"
+    echo precious >"$old/data/fresh.txt"
+    touch -d '90 days ago' "$old/data/fresh.txt" "$old/data" "$old"
+    cat >>"$HOME/.config/reclaim/steps.toml" <<'TOML'
+
+[[step]]
+name = "agecache"
+paths = ["~/.cache/agecache/*"]
+older_than_days = 30
+TOML
+    "$bin" --yes agecache >"$out/agecache" 2>&1
+    has agecache "it holds another filesystem at $old/data"
+    [ -f "$old/data/fresh.txt" ] || fail "the file on the mount went"
+
+    echo "== emptying the Trash never deletes in a mount"
+    carried="$trash/files/carried"
+    mkdir -p "$carried/data"
+    printf '[Trash Info]\nPath=/somewhere/carried\n' >"$trash/info/carried.trashinfo"
+    sudo mount -t tmpfs -o size=8m tmpfs "$carried/data"
+    sudo chown "$(id -u)" "$carried/data"
+    echo precious >"$carried/data/fresh.txt"
+    printf 'y\n' | RECLAIM_TTY=/dev/stdin "$bin" --empty-trash puppeteer >"$out/mounted" 2>&1
+    cat "$out/mounted"
+    has mounted "left what is on another filesystem: $carried/data"
+    [ -f "$carried/data/fresh.txt" ] || fail "emptying deleted a file on a mount"
+    [ -f "$trash/info/carried.trashinfo" ] || fail "the info file of an item that stays went"
+    [ ! -e "$trash/files/puppeteer" ] || fail "the rest of the Trash stayed"
+    sudo umount "$old/data" "$carried/data"
+fi
 
 echo "PASS"

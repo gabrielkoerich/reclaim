@@ -40,31 +40,33 @@ jobs:
       - run: cargo fmt -- --check
       - run: cargo clippy --all-targets -- -D warnings
 
-      # A tmpfs inside the test folder is a second filesystem, which walks must not enter
+      # A tmpfs two levels inside the test folder is a second filesystem: walks must not enter it,
+      # plans must keep what holds it and emptying the Trash must not delete in it
       - name: XFS reflink volume
         if: matrix.fs == 'xfs'
         run: |
-          command -v mkfs.xfs >/dev/null || sudo apt-get install -y xfsprogs
+          command -v mkfs.xfs >/dev/null || { sudo apt-get update && sudo apt-get install -y xfsprogs; }
           truncate -s 4G /tmp/xfs.img
           mkfs.xfs -m reflink=1 /tmp/xfs.img
           sudo mkdir -p /mnt/xfs && sudo mount -o loop /tmp/xfs.img /mnt/xfs
-          sudo mkdir -p /mnt/xfs/tmp /mnt/xfs/outer/inner
-          sudo mount -t tmpfs -o size=64m tmpfs /mnt/xfs/outer/inner
+          sudo mkdir -p /mnt/xfs/tmp /mnt/xfs/home/old/data
+          sudo mount -t tmpfs -o size=64m tmpfs /mnt/xfs/home/old/data
           sudo chown -R "$USER" /mnt/xfs
           echo "TMPDIR=/mnt/xfs/tmp" >> "$GITHUB_ENV"
           echo "RECLAIM_EXPECT_CLONE=1" >> "$GITHUB_ENV"
-          echo "RECLAIM_TEST_MOUNT=/mnt/xfs/outer/inner" >> "$GITHUB_ENV"
+          echo "RECLAIM_TEST_MOUNT=/mnt/xfs/home/old/data" >> "$GITHUB_ENV"
 
       - run: cargo test
 
-  # A real clean of fake caches in a throwaway home, checked in the freedesktop Trash
+  # A real clean of fake caches in a throwaway home, checked in the freedesktop Trash. A debug build,
+  # as only that reads answers from RECLAIM_TTY. The script mounts a tmpfs with sudo
   e2e:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.1
-      - run: cargo build --release
-      - run: sh tests/e2e-linux.sh target/release/reclaim
+      - run: cargo build
+      - run: sh tests/e2e-linux.sh target/debug/reclaim
 
   # On main: next version from conventional commits (feat minor, breaking major, else patch)
   version:
