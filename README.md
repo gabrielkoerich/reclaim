@@ -36,7 +36,7 @@ reclaim --list       # list the steps
 A clean has three stages:
 
 1. Measure. reclaim plans every step at once, up to 8 at a time, and changes nothing.
-2. Pick. A checklist shows each step that has work, largest first: its size, its name and what it takes, with what it keeps under it. Nothing is ticked at first. Arrow keys, `j` and `k`, or a row number move, space ticks, `a` ticks all, enter takes, and `q` or Esc quits with nothing changed. Only a key pressed on its own ticks or takes: a paste is dropped, and a burst of keys can only move or quit. Steps with nothing to do or skipped are listed under it. After enter, reclaim prints the total it takes and asks nothing more.
+2. Pick. A checklist shows each step that has work, largest first: its size, its name and what it takes, with what it keeps under it. Nothing is ticked at first. Arrow keys or `j` and `k` move, space ticks, `a` ticks all, enter takes, and `q` or Esc quits with nothing changed. Only a key pressed on its own ticks or takes: a paste is dropped, and a burst of keys can only move or quit. Steps with nothing to do or skipped are listed under it. After enter, reclaim prints the total it takes and asks nothing more. Where two ticked steps nest, the files they share count once in that total and in the report.
 3. Run. The ticked steps that move files run up to 4 at a time. Steps whose paths nest, such as `claude-jobs` and the `tmp` folders of `claude-job-tmp`, run one after the other, the inner one first. The worktrees step and the command steps run after them, one at a time, since a command such as `git cow cleanup` can touch the same repositories. Each step prints its lines together when it finishes, so the output of two steps never mixes. A step reports what it keeps at run time, such as a target folder where a build started after the plan, or an app opened since.
 
 Without a terminal, the checklist is a typed prompt that takes numbers such as `1 3 5-7`, `all` or `none`. With no `/dev/tty` at all, nothing is taken.
@@ -44,6 +44,30 @@ Without a terminal, the checklist is a typed prompt that takes numbers such as `
 With `--yes`, every step runs without the checklist, except the always-ask steps and the forced ones, which still need a tick. `-n` and `--yes` together are an error.
 
 Files go to the Trash. Add `--empty-trash` to empty it at the end. A command step, such as `brew cleanup`, runs with its output held until it ends.
+
+At the end, a report shows what was cleaned, what is in the Trash and what was not cleaned:
+
+```
+Cleaned
+  rust-target          3.0G  of 18.0G, clones elsewhere keep the rest
+  npm                  1.0G
+  brew         about 200.0M  ran brew cleanup, exit status: 0
+  uv               about 0B  ran uv cache prune, exit status: 2
+  total                4.0G  and about 200.0M from 2 commands
+In the Trash
+  rust-target  27 items  18.0G (frees 3.0G)
+  npm            1 item  1.0G
+  The Trash holds 5.0G now. The space comes back only when it is emptied, or pass --empty-trash.
+Not cleaned
+  claude-sessions  not ticked  2.0G
+  kept rust-target ~/code/y/target: a build is running in it
+  kept npm ~/.npm/.env: holds a key or secret
+  failed uv: uv cache prune (exit status: 2)
+  nothing to do: bun, pnpm  skipped: brave (Brave is open)
+free space: 100.0G before, 103.0G now
+```
+
+A step that moves files shows what it frees. A command step shows the change of free space while it ran, as "about", since other processes write to the disk too. The Trash size counts what `du` counts, and is unknown when macOS refuses to list `~/.Trash` without Full Disk Access. A `-n` dry run prints the plan, not the report.
 
 The built-in steps cover:
 
@@ -61,7 +85,7 @@ Apple's own caches, such as CloudKit, are never touched. More than 50 files from
 
 A size such as `18.2G (frees 3.1G)` means clones elsewhere keep the other 15.1 GB.
 
-After the steps, reclaim prints the free space, how much more macOS can purge by itself, and how many Time Machine local snapshots still hold deleted files.
+After the report, reclaim prints how much more macOS can purge by itself, and how many Time Machine local snapshots still hold deleted files.
 
 ## Cargo build output
 

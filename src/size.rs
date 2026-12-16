@@ -42,6 +42,15 @@ impl Size {
     pub(crate) fn is_mostly_shared(self) -> bool {
         self.frees.saturating_mul(100) < self.allocated.saturating_mul(95)
     }
+
+    /// Each figure less the same figure of `other`, never below zero.
+    pub(crate) fn saturating_sub(self, other: Self) -> Self {
+        Self {
+            allocated: self.allocated.saturating_sub(other.allocated),
+            unique: self.unique.saturating_sub(other.unique),
+            frees: self.frees.saturating_sub(other.frees),
+        }
+    }
 }
 
 impl AddAssign for Size {
