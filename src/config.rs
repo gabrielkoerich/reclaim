@@ -79,6 +79,8 @@ pub(crate) enum Consent {
     AlwaysAsk,
     /// Runs only when named on the command line.
     OptIn,
+    /// Runs only when named with `--force`, and asks even with `--yes`.
+    Forced,
 }
 
 #[derive(Debug, Deserialize)]
