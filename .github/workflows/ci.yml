@@ -83,7 +83,7 @@ jobs:
   # Built here so nobody installing has to: a formula that builds from source makes Homebrew
   # install its own Rust, also for someone who keeps Rust in rustup. Before the release job, so
   # a macOS runner that never comes delays a release and leaves nothing half published
-  # One job builds both targets, so a release waits for one hosted macOS runner and never gets half
+  # One job builds both targets, so a release waits for one hosted macOS runner and gets both binaries or none
   binaries:
     needs: version
     if: needs.version.outputs.version
@@ -107,9 +107,15 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+          for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:x86_64; do
+            target="${pair%%:*}"
+            arch="${pair##*:}"
             cargo build --release --target "$target"
-            file "target/$target/release/reclaim"
+            built="$(lipo -archs "target/$target/release/reclaim")"
+            if [ "$built" != "$arch" ]; then
+              echo "$target built for $built, expected $arch"
+              exit 1
+            fi
             tar -czf "reclaim-$target.tar.gz" -C "target/$target/release" reclaim
           done
           # The runner is arm64, so only that binary can be run here
