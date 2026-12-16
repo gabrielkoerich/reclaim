@@ -79,6 +79,8 @@ pub(crate) enum Consent {
     AlwaysAsk,
     /// Runs only when named on the command line.
     OptIn,
+    /// Runs only when named with `--force`, and asks even with `--yes`.
+    Forced,
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,6 +279,30 @@ mod tests {
         let total = names.len();
         names.dedup();
         assert_eq!(names.len(), total, "a built-in step name is used twice");
+    }
+
+    #[test]
+    fn hugging_face_models_go_only_when_forced() {
+        let steps = merge(BUILT_IN, None).unwrap().steps;
+        let reaching: Vec<&Step> = steps
+            .iter()
+            .filter(|step| {
+                matches!(&step.action, Action::Trash { patterns, .. }
+                    if patterns.iter().any(|pattern| pattern.contains("huggingface")))
+            })
+            .collect();
+        assert!(
+            !reaching.is_empty(),
+            "no step reaches the hub, so this test checks nothing"
+        );
+        for step in reaching {
+            assert_eq!(
+                step.consent,
+                Consent::Forced,
+                "{} must need --force",
+                step.name
+            );
+        }
     }
 
     #[test]

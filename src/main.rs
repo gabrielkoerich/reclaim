@@ -42,8 +42,9 @@ usage: reclaim [-n | --yes] [--force] [--min SIZE] [--days N] [--empty-trash] [n
 Asks before each step. Files go to the Trash.
 
   -n, --dry-run   print the plan and change nothing
-  -y, --yes       do every step without asking, except the ones marked always-ask
-  -f, --force     also take what holds a key or secret, and merged worktrees with changes
+  -y, --yes       do every step without asking, except the always-ask and forced ones
+  -f, --force     also take what holds a key or secret, and merged worktrees with changes,
+                  and allow the forced steps, such as hf-cache, when named
       --min SIZE  skip what frees less, such as 500M or 1G
       --days N    use N days as the age for every step that has one
       --empty-trash  empty the Trash at the end
@@ -189,14 +190,22 @@ fn parse_du(args: impl Iterator<Item = String>) -> Result<Request> {
     Ok(Request::Du(depth, rows, paths))
 }
 
-/// The steps to run: the named ones, or every step that is not opt-in.
-fn select(steps: Vec<Step>, names: &[String]) -> Result<Vec<Step>> {
+/// The steps to run: the named ones, or every step that is not opt-in. A forced step also
+/// needs `--force`, and naming it without that is an error.
+fn select(steps: Vec<Step>, names: &[String], forced: bool) -> Result<Vec<Step>> {
     if names.is_empty() {
         return Ok(steps
             .into_iter()
-            .filter(|step| step.consent != Consent::OptIn)
+            .filter(|step| !matches!(step.consent, Consent::OptIn | Consent::Forced))
             .collect());
     }
+    let refused = steps
+        .iter()
+        .find(|step| step.consent == Consent::Forced && !forced && names.contains(&step.name));
+    if let Some(step) = refused {
+        bail!("{} runs only with --force", step.name);
+    }
+
     for name in names {
         let known = steps
             .iter()
@@ -214,6 +223,7 @@ fn select(steps: Vec<Step>, names: &[String]) -> Result<Vec<Step>> {
                     .as_ref()
                     .is_some_and(|group| names.contains(group))
         })
+        .filter(|step| forced || step.consent != Consent::Forced)
         .collect())
 }
 
@@ -248,7 +258,7 @@ impl Session {
     /// Says whether to do a step: never on a dry run, on a yes answer when asking.
     fn agree(&self, consent: Consent, what: &str) -> bool {
         match (self.mode, consent) {
-            (Mode::DryRun, Consent::AlwaysAsk) => {
+            (Mode::DryRun, Consent::AlwaysAsk | Consent::Forced) => {
                 ui::say(&format!("  {} ask to {what}", self.paint.dim("would")));
                 false
             }
@@ -260,7 +270,7 @@ impl Session {
                 ui::say(&format!("  {} {what}", self.paint.green("+")));
                 true
             }
-            (Mode::Ask, _) | (Mode::Yes, Consent::AlwaysAsk) => {
+            (Mode::Ask, _) | (Mode::Yes, Consent::AlwaysAsk | Consent::Forced) => {
                 ui::confirm(what, &self.tty, self.paint)
             }
         }
@@ -519,6 +529,7 @@ fn list(steps: &[Step], guard: &Guard, paint: Paint) {
             Consent::Default => "",
             Consent::AlwaysAsk => "  always asks",
             Consent::OptIn => "  opt-in",
+            Consent::Forced => "  only with --force",
         };
         ui::say(&format!(
             "{:<20} {:<12}{}",
@@ -651,7 +662,7 @@ fn why(path: &Path, steps: &[Step], guard: &Guard, paint: Paint) {
 }
 
 fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
-    let mut steps = select(steps, &request.names)?;
+    let mut steps = select(steps, &request.names, request.care == Care::Force)?;
     if let Some(days) = request.days {
         for step in &mut steps {
             match &mut step.action {
@@ -877,15 +888,36 @@ mod tests {
             step("templates", None, Consent::OptIn),
             step("npm", Some("caches"), Consent::AlwaysAsk),
         ];
-        assert_eq!(names(&select(steps.clone(), &[]).unwrap()), ["uv", "npm"]);
         assert_eq!(
-            names(&select(steps.clone(), &args("templates")).unwrap()),
+            names(&select(steps.clone(), &[], false).unwrap()),
+            ["uv", "npm"]
+        );
+        assert_eq!(
+            names(&select(steps.clone(), &args("templates"), false).unwrap()),
             ["templates"]
         );
         assert_eq!(
-            names(&select(steps.clone(), &args("caches")).unwrap()),
+            names(&select(steps.clone(), &args("caches"), false).unwrap()),
             ["uv", "npm"]
         );
-        assert!(select(steps, &args("nope")).is_err());
+        assert!(select(steps, &args("nope"), false).is_err());
+    }
+
+    #[test]
+    fn a_forced_step_runs_only_when_named_with_force() {
+        let steps = vec![
+            step("uv", Some("caches"), Consent::Default),
+            step("hf-cache", Some("models"), Consent::Forced),
+        ];
+        assert_eq!(names(&select(steps.clone(), &[], true).unwrap()), ["uv"]);
+        assert!(select(steps.clone(), &args("hf-cache"), false).is_err());
+        assert_eq!(
+            names(&select(steps.clone(), &args("models"), false).unwrap()),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            names(&select(steps, &args("hf-cache"), true).unwrap()),
+            ["hf-cache"]
+        );
     }
 }

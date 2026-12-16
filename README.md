@@ -45,7 +45,7 @@ The built-in steps cover:
 - Docker's build cache, unavailable simulators, and Xcode's DerivedData and device support files
 - sessions older than 30 days of Claude Code, Codex, opencode and Grok, and the scratch folders of Claude Code background jobs after three days
 
-Two steps run only when you name them: `hf-cache` takes Hugging Face models downloaded over a month ago, and `simulator-data` erases every simulator.
+`simulator-data` runs only when you name it and erases every simulator. `hf-cache` runs only when you name it with `--force`, and it asks even with `--yes`. It takes Hugging Face models downloaded over a month ago, and the cache cannot tell a model in daily use from an unused one.
 
 Apple's own caches, such as CloudKit, are never touched. More than 50 files from one step go to the Trash as one folder that keeps their layout.
 

@@ -21,7 +21,8 @@
 #   older_than_days  with paths, only what was last modified before that
 #   each             "entry" (default) tests each match, "file" tests the files under it
 #   has              with paths, a file each match must hold, such as CACHEDIR.TAG
-#   consent         "default", "always-ask" (asks even with --yes), "opt-in" (only when named)
+#   consent         "default", "always-ask" (asks even with --yes), "opt-in" (only when named),
+#                    "forced" (only when named with --force, and asks)
 #   note             a line shown with the step
 
 # Package managers
@@ -221,12 +222,12 @@ rust_toolchains = [
 # Models
 #
 # The hub cache has no record of when a model was last loaded, so the age is the day its files
-# were downloaded. That is why the step runs only when named.
+# were downloaded. A model in daily use looks old, so the step runs only when named with --force.
 
 [[step]]
 name = "hf-cache"
 group = "models"
-consent = "opt-in"
+consent = "forced"
 paths = ["~/.cache/huggingface/hub/models--*", "~/.cache/huggingface/hub/datasets--*"]
 older_than_days = 30
 note = "models and datasets downloaded over a month ago, each downloads again when loaded"
