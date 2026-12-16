@@ -244,23 +244,36 @@ pub(crate) fn user_file(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf 
         .join("steps.toml")
 }
 
-/// The base folders a path may start with, and the folder under home each one defaults to.
-const BASES: [(&str, &str); 4] = [
-    ("$XDG_CACHE_HOME", ".cache"),
-    ("$XDG_DATA_HOME", ".local/share"),
-    ("$XDG_STATE_HOME", ".local/state"),
-    ("$GRADLE_USER_HOME", ".gradle"),
+/// The base folders a path may start with, the folder under home each one defaults to, and
+/// whether a relative value falls back to it. Gradle resolves a relative `GRADLE_USER_HOME` from
+/// the current folder, so a path under it is skipped.
+const BASES: [(&str, &str, bool); 4] = [
+    ("$XDG_CACHE_HOME", ".cache", true),
+    ("$XDG_DATA_HOME", ".local/share", true),
+    ("$XDG_STATE_HOME", ".local/state", true),
+    ("$GRADLE_USER_HOME", ".gradle", false),
 ];
+
+/// What a path or pattern starts with.
+#[derive(Debug, PartialEq, Eq)]
+enum Base<'a> {
+    /// A folder, and the rest of the pattern as written.
+    Folder(PathBuf, &'a str),
+    /// Nothing to expand, the pattern is used as written.
+    Literal,
+    /// A variable with a value that cannot be used, so the pattern matches nothing.
+    Skip,
+}
 
 /// A path or pattern as written in a steps file: a leading `~/` is the home folder, and a
 /// leading `$XDG_CACHE_HOME/`, `$XDG_DATA_HOME/`, `$XDG_STATE_HOME/` or `$GRADLE_USER_HOME/` is
-/// that folder.
-pub(crate) fn expand(pattern: &str, home: &Path) -> PathBuf {
+/// that folder. `None` when it names nothing, see [`BASES`].
+pub(crate) fn expand(pattern: &str, home: &Path) -> Option<PathBuf> {
     expand_with(pattern, home, |name| env::var_os(name))
 }
 
 /// The pattern as a glob, with the folder it starts with escaped, so a `*` or `[` in `HOME` or
-/// in an XDG value matches only itself. `None` when the folder is not UTF-8.
+/// in an XDG value matches only itself. `None` when it names nothing or the folder is not UTF-8.
 pub(crate) fn glob(pattern: &str, home: &Path) -> Option<String> {
     glob_with(pattern, home, |name| env::var_os(name))
 }
@@ -271,37 +284,48 @@ fn base_with<'a>(
     pattern: &'a str,
     home: &Path,
     var: impl Fn(&str) -> Option<OsString>,
-) -> Option<(PathBuf, &'a str)> {
+) -> Base<'a> {
     if let Some(rest) = pattern.strip_prefix("~/") {
-        return Some((home.to_path_buf(), rest));
+        return Base::Folder(home.to_path_buf(), rest);
     }
 
-    BASES.iter().find_map(|(name, default)| {
-        let rest = pattern.strip_prefix(name)?;
+    for (name, default, falls_back) in BASES {
+        let Some(rest) = pattern.strip_prefix(name) else {
+            continue;
+        };
         let rest = match rest.strip_prefix('/') {
             Some(rest) => rest,
             None if rest.is_empty() => rest,
-            None => return None,
+            None => continue,
         };
-        let base = var(name.trim_start_matches('$'))
-            .map(PathBuf::from)
-            .filter(|base| base.is_absolute())
-            .unwrap_or_else(|| home.join(default));
-        Some((base, rest))
-    })
+        let value = var(name.trim_start_matches('$')).filter(|value| !value.is_empty());
+        return match value.map(PathBuf::from) {
+            Some(base) if base.is_absolute() => Base::Folder(base, rest),
+            Some(_) if !falls_back => Base::Skip,
+            _ => Base::Folder(home.join(default), rest),
+        };
+    }
+    Base::Literal
 }
 
-fn expand_with(pattern: &str, home: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+fn expand_with(
+    pattern: &str,
+    home: &Path,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
     match base_with(pattern, home, var) {
-        Some((base, "")) => base,
-        Some((base, rest)) => base.join(rest),
-        None => PathBuf::from(pattern),
+        Base::Folder(base, "") => Some(base),
+        Base::Folder(base, rest) => Some(base.join(rest)),
+        Base::Literal => Some(PathBuf::from(pattern)),
+        Base::Skip => None,
     }
 }
 
 fn glob_with(pattern: &str, home: &Path, var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
-    let Some((base, rest)) = base_with(pattern, home, var) else {
-        return Some(pattern.to_owned());
+    let (base, rest) = match base_with(pattern, home, var) {
+        Base::Folder(base, rest) => (base, rest),
+        Base::Literal => return Some(pattern.to_owned()),
+        Base::Skip => return None,
     };
     let base = glob::Pattern::escape(base.to_str()?);
     if rest.is_empty() {
@@ -685,8 +709,8 @@ mod tests {
         ];
         for (pattern, var, expected) in cases {
             assert_eq!(
-                expand_with(pattern, home, var),
-                Path::new(expected),
+                expand_with(pattern, home, var).as_deref(),
+                Some(Path::new(expected)),
                 "{pattern}"
             );
         }
@@ -699,11 +723,28 @@ mod tests {
         ];
         for (pattern, expected) in cases {
             assert_eq!(
-                expand_with(pattern, home, set),
-                Path::new(expected),
+                expand_with(pattern, home, set).as_deref(),
+                Some(Path::new(expected)),
                 "{pattern}"
             );
         }
+
+        let gradle = |value: &'static str| {
+            move |name: &str| (name == "GRADLE_USER_HOME").then(|| OsString::from(value))
+        };
+        assert_eq!(
+            expand_with("$GRADLE_USER_HOME/caches", home, gradle("/g")).as_deref(),
+            Some(Path::new("/g/caches"))
+        );
+        assert_eq!(
+            expand_with("$GRADLE_USER_HOME/caches", home, gradle("rel")),
+            None,
+            "Gradle reads a relative value from the current folder"
+        );
+        assert_eq!(
+            glob_with("$GRADLE_USER_HOME/caches", home, gradle("rel")),
+            None
+        );
     }
 
     #[test]

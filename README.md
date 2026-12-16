@@ -147,7 +147,7 @@ run = "pnpm store prune"
 
 A step with `os = "macos"` or `os = "linux"` applies only on that system. On any other it is not listed in `--list`, the checklist or `-n`, a group leaves it out, and naming it is an error. The built-in steps for Xcode, the simulators and `~/Library` are macOS only. A macOS step and a Linux step may share a name, such as `chrome-cache`, and a step of yours with that name replaces both.
 
-A path in `paths` or `protect` can start with `$XDG_CACHE_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME` or `$GRADLE_USER_HOME`. Each is `~/.cache`, `~/.local/share`, `~/.local/state` or `~/.gradle` when it is unset or not an absolute path, as the XDG spec says. A `*` or `[` in the value or in the home folder matches only itself.
+A path in `paths` or `protect` can start with `$XDG_CACHE_HOME`, `$XDG_DATA_HOME`, `$XDG_STATE_HOME` or `$GRADLE_USER_HOME`. Each is `~/.cache`, `~/.local/share`, `~/.local/state` or `~/.gradle` when it is unset or not an absolute path, as the XDG spec says. A relative `GRADLE_USER_HOME` is relative to the current folder for Gradle, so a path under it matches nothing. A `*` or `[` in the value or in the home folder matches only itself.
 
 A step does one of three things:
 

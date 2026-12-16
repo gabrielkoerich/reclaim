@@ -10,7 +10,8 @@
 #              that starts with a dot, so a hidden folder is matched only when it is named.
 #              A path can start with $XDG_CACHE_HOME, $XDG_DATA_HOME, $XDG_STATE_HOME or
 #              $GRADLE_USER_HOME, which are ~/.cache, ~/.local/share, ~/.local/state and
-#              ~/.gradle when unset or not absolute. Use them only for a tool that follows them
+#              ~/.gradle when unset or not absolute, but a path under a relative $GRADLE_USER_HOME
+#              matches nothing. Use them only for a tool that follows them
 #   worktrees  folders to look for git repositories in, up to three levels down. Worktrees on
 #              a branch that is merged or squashed into the default branch go to the Trash,
 #              unless they have changes, are locked or are detached. The branch stays.

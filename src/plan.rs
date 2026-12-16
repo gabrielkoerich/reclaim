@@ -545,7 +545,7 @@ fn plan_cargo(
 fn resolve(roots: &[String], home: &Path) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = roots
         .iter()
-        .filter_map(|root| expand(root, home).canonicalize().ok())
+        .filter_map(|root| expand(root, home)?.canonicalize().ok())
         .collect();
     roots.sort();
     roots.dedup();

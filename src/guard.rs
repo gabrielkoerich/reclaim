@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
@@ -107,7 +108,10 @@ impl Guard {
             {
                 continue;
             }
-            for form in forms.into_iter().flatten() {
+            // A canonical form that is home or outside it, as of a link to home, would guard all
+            let [written, canonical] = forms;
+            let canonical = canonical.filter(|form| is_under(form, &self.home));
+            for form in [written, canonical].into_iter().flatten() {
                 if self.personal.contains(&form) {
                     continue;
                 }
@@ -136,7 +140,7 @@ impl Guard {
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            matched.push(folder);
+            matched.extend(folder);
             for folder in matched {
                 // Resolved when it exists, so a path reached through a symlink still matches
                 self.protected.push(folder.canonicalize().unwrap_or(folder));
@@ -188,11 +192,12 @@ impl Guard {
         }
         // A symlink goes as the link, so its name is kept as written, with the case folded
         let real = path.file_name().map(|name| resolved.join(name));
-        let paths: Vec<PathBuf> = [Some(path), real.as_deref()]
+        let mut paths: Vec<PathBuf> = [Some(path), real.as_deref()]
             .into_iter()
             .flatten()
             .map(folded)
             .collect();
+        paths.extend(on_disk(path, &resolved).iter().map(|path| folded(path)));
         let is_in = |folders: &[PathBuf]| {
             folders
                 .iter()
@@ -226,6 +231,33 @@ impl Guard {
         }
         None
     }
+}
+
+/**
+ * The names `path` has on disk, under its resolved parent. A macOS volume finds `Cafe\u{301}` for
+ * `Café` and `STRASSE` for `Straße`, which folding cannot match, and the name it stores is the one
+ * the guard knows. A symlink goes as the link, so its name is the entry of its parent with the same
+ * inode. Empty when the path does not exist
+ **/
+fn on_disk(path: &Path, resolved: &Path) -> Vec<PathBuf> {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if !metadata.file_type().is_symlink() {
+        return path.canonicalize().into_iter().collect();
+    }
+
+    let Ok(entries) = fs::read_dir(resolved) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            fs::symlink_metadata(entry.path())
+                .is_ok_and(|found| found.dev() == metadata.dev() && found.ino() == metadata.ino())
+        })
+        .map(|entry| resolved.join(entry.file_name()))
+        .collect()
 }
 
 /**
@@ -593,6 +625,22 @@ XDG_RELATIVE_DIR="rel/x"
     }
 
     #[test]
+    fn a_user_dir_that_links_to_home_does_not_guard_all_of_home() {
+        let (_disk, guard) = home();
+        let home = guard.home().to_path_buf();
+        symlink(&home, home.join("Desk")).unwrap();
+        fs::create_dir_all(home.join("xdg")).unwrap();
+        fs::write(
+            home.join("xdg/user-dirs.dirs"),
+            "XDG_DESKTOP_DIR=\"$HOME/Desk\"\n",
+        )
+        .unwrap();
+        let guard = guard.with_user_dirs(Some(&home.join("xdg")));
+        assert_eq!(guard.user_dirs(), [home.join("Desk")]);
+        assert_eq!(guard.refusal(&home.join(".cache/tool"), Kind::Files), None);
+    }
+
+    #[test]
     fn a_user_dir_written_through_a_linked_home_stays() {
         let (disk, guard) = home();
         let home = guard.home().to_path_buf();
@@ -608,6 +656,54 @@ XDG_RELATIVE_DIR="rel/x"
             guard.refusal(&home.join("Arquivos/Fotos/2024"), Kind::Files),
             Some("it is in a folder of personal data")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_path_in_another_normalization_or_full_case_folding_is_the_same_folder_on_macos() {
+        let (_disk, guard) = home();
+        let home = guard.home().to_path_buf();
+        for folder in [
+            "Fotos/Caf\u{e9}/2024",
+            "work/Stra\u{df}e/notes",
+            "Arquivos/data",
+        ] {
+            fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        symlink(
+            home.join("Arquivos/data"),
+            home.join("Arquivos/M\u{fa}sica"),
+        )
+        .unwrap();
+        fs::create_dir_all(home.join("xdg")).unwrap();
+        let dirs = "XDG_MUSIC_DIR=\"$HOME/Arquivos/M\u{fa}sica\"\n";
+        fs::write(home.join("xdg/user-dirs.dirs"), dirs).unwrap();
+        let protect = [
+            "~/Fotos/Caf\u{e9}".to_owned(),
+            "~/work/Stra\u{df}e".to_owned(),
+        ];
+        let guard = guard
+            .with_user_dirs(Some(&home.join("xdg")))
+            .protecting(&protect);
+        let protected = Some("it is protected in your steps file");
+        let cases = [
+            ("Fotos/Cafe\u{301}", protected),
+            ("Fotos/Cafe\u{301}/2024", protected),
+            ("work/STRASSE", protected),
+            ("work/STRASSE/notes", protected),
+            // The link itself, written in NFD, is the user dir
+            (
+                "Arquivos/Mu\u{301}sica",
+                Some("it is in a folder of personal data"),
+            ),
+        ];
+        for (path, why) in cases {
+            assert!(
+                home.join(path).exists(),
+                "{path} must exist through the volume"
+            );
+            assert_eq!(guard.refusal(&home.join(path), Kind::Files), why, "{path}");
+        }
     }
 
     #[cfg(target_os = "macos")]
