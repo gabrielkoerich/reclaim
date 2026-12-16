@@ -36,7 +36,7 @@ reclaim --list       # list the steps
 A clean has three stages:
 
 1. Measure. reclaim plans every step at once, up to 8 at a time, and changes nothing.
-2. Pick. A checklist shows each step that has work, largest first: its size, its name and what it takes, with what it keeps under it. Nothing is ticked at first. Arrow keys or `j` and `k` move, space ticks, `a` ticks all, enter takes, and `q` or Esc quits with nothing changed. Steps with nothing to do or skipped are listed under it. After enter, reclaim prints the total it takes and asks nothing more.
+2. Pick. A checklist shows each step that has work, largest first: its size, its name and what it takes, with what it keeps under it. Nothing is ticked at first. Arrow keys, `j` and `k`, or a row number move, space ticks, `a` ticks all, enter takes, and `q` or Esc quits with nothing changed. Only a key pressed on its own ticks or takes: a paste is dropped, and a burst of keys can only move or quit. Steps with nothing to do or skipped are listed under it. After enter, reclaim prints the total it takes and asks nothing more.
 3. Run. The ticked steps run, up to 4 at a time. Each step prints its lines together when it finishes, so the output of two steps never mixes. A step reports what it keeps at run time, such as a target folder where a build started after the plan, or an app opened since.
 
 Without a terminal, the checklist is a typed prompt that takes numbers such as `1 3 5-7`, `all` or `none`. With no `/dev/tty` at all, nothing is taken.

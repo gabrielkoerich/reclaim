@@ -4,16 +4,20 @@ use std::{
     fmt::Write as _,
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Read, Write as _},
-    mem::MaybeUninit,
+    mem::{self, MaybeUninit},
     os::fd::AsRawFd,
     path::Path,
 };
 
 use crate::ui::{self, Paint};
 
-const HELP: &str = "↑↓ or j k move, space ticks, a ticks all, enter takes, q quits";
+const HELP: &str = "↑↓, j k or a row number move, space ticks, a ticks all, enter takes, q quits";
 
 const PROMPT: &str = "Take which? numbers like 1 3 5-7, all, or none";
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+
+const PASTE_END: &[u8] = b"\x1b[201~";
 
 /// How long to wait for the rest of an arrow key after its escape byte.
 const ESCAPE_WAIT_MS: libc::c_int = 30;
@@ -33,6 +37,8 @@ pub(crate) enum Key {
     All,
     Confirm,
     Cancel,
+    /// A number typed on its own, which moves the cursor to that row, counted from 1.
+    Row(usize),
     Other,
 }
 
@@ -79,9 +85,12 @@ impl Checklist {
                 let every = self.ticked.iter().all(|tick| *tick);
                 self.ticked.fill(!every);
             }
+            Key::Row(row) if (1..=len).contains(&row) => {
+                self.cursor = row - 1;
+            }
             Key::Confirm => return Answer::Taken(self.taken()),
             Key::Cancel => return Answer::Cancelled,
-            Key::Up | Key::Down | Key::Other => {}
+            Key::Up | Key::Down | Key::Row(_) | Key::Other => {}
         }
         Answer::Open
     }
@@ -95,25 +104,83 @@ impl Checklist {
     }
 }
 
-/// The keys in what one read of the terminal gave. A fast typist or a paste sends several.
-pub(crate) fn decode(bytes: &[u8]) -> Vec<Key> {
-    if bytes.is_empty() {
-        // The end of input
-        return vec![Key::Cancel];
-    }
+/// The keys in some bytes from the terminal. Digits next to each other are one row number.
+fn decode(bytes: &[u8]) -> Vec<Key> {
     let mut keys: Vec<Key> = Vec::new();
     let mut rest = bytes;
     while let Some(&first) = rest.first() {
+        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
         let (key, used) = match rest {
             [0x1b, b'[' | b'O', b'A', ..] => (Key::Up, 3),
             [0x1b, b'[' | b'O', b'B', ..] => (Key::Down, 3),
             [0x1b, b'[' | b'O', _, ..] => (Key::Other, 3),
+            _ if digits > 0 => {
+                let number = rest.iter().take(digits).try_fold(0_usize, |number, digit| {
+                    number
+                        .checked_mul(10)?
+                        .checked_add(usize::from(digit - b'0'))
+                });
+                (number.map_or(Key::Other, Key::Row), digits)
+            }
             _ => (byte_key(first), 1),
         };
         keys.push(key);
         rest = rest.get(used..).unwrap_or_default();
     }
     keys
+}
+
+/// Where `mark` starts in `bytes`.
+fn find(bytes: &[u8], mark: &[u8]) -> Option<usize> {
+    bytes.windows(mark.len()).position(|window| window == mark)
+}
+
+/**
+ * Turns what the terminal sends into keys, so that only a key pressed on its own can tick or
+ * take. Text between the marks of a bracketed paste is dropped. A read that holds more than
+ * one key, as a paste without marks or a burst of typing gives, keeps only the keys that move
+ * or quit, so pasting `cargo clean` with its newline can neither tick every row nor confirm
+ **/
+#[derive(Debug, Default)]
+pub(crate) struct Decoder {
+    pasting: bool,
+    /// The end of a paste, which may hold the first bytes of a split end mark.
+    carry: Vec<u8>,
+}
+
+impl Decoder {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Vec<Key> {
+        if bytes.is_empty() {
+            // The end of input
+            return vec![Key::Cancel];
+        }
+        let mut input = mem::take(&mut self.carry);
+        input.extend_from_slice(bytes);
+        let mut typed: Vec<u8> = Vec::new();
+        let mut rest = input.as_slice();
+        loop {
+            let mark = if self.pasting { PASTE_END } else { PASTE_START };
+            let Some(at) = find(rest, mark) else {
+                if self.pasting {
+                    let kept = rest.len().saturating_sub(PASTE_END.len() - 1);
+                    self.carry = rest.get(kept..).unwrap_or_default().to_vec();
+                } else {
+                    typed.extend_from_slice(rest);
+                }
+                break;
+            };
+            if !self.pasting {
+                typed.extend_from_slice(rest.get(..at).unwrap_or_default());
+            }
+            self.pasting = !self.pasting;
+            rest = rest.get(at + mark.len()..).unwrap_or_default();
+        }
+        let mut keys = decode(&typed);
+        if keys.len() > 1 {
+            keys.retain(|key| matches!(key, Key::Up | Key::Down | Key::Row(_) | Key::Cancel));
+        }
+        keys
+    }
 }
 
 fn byte_key(byte: u8) -> Key {
@@ -236,10 +303,18 @@ pub(crate) fn pick(
     let Ok(terminal) = File::open(tty) else {
         return Some(Vec::new());
     };
-    Some(typed(rows, footer, terminal, paint))
+    // A terminal echoes the answer, a file does not
+    let echo = !terminal.is_terminal();
+    Some(typed(rows, footer, BufReader::new(terminal), echo, paint))
 }
 
-fn typed(rows: &[Row], footer: &[String], terminal: File, paint: Paint) -> Vec<usize> {
+fn typed(
+    rows: &[Row],
+    footer: &[String],
+    answers: impl BufRead,
+    echo: bool,
+    paint: Paint,
+) -> Vec<usize> {
     for (index, row) in rows.iter().enumerate() {
         ui::say(&format!("{:>4}  {}", index + 1, row.line));
         for line in &row.below {
@@ -249,9 +324,7 @@ fn typed(rows: &[Row], footer: &[String], terminal: File, paint: Paint) -> Vec<u
     for line in footer {
         ui::say(line);
     }
-    // A terminal echoes the answer, a file does not
-    let echo = !terminal.is_terminal();
-    let mut answers = BufReader::new(terminal).lines();
+    let mut answers = answers.lines();
     loop {
         let mut out = io::stdout();
         let asked = write!(out, "{} {PROMPT} ", paint.pink("?"));
@@ -290,6 +363,7 @@ fn checklist(
     }
     let raw = Raw::enter(&terminal)?;
     let mut state = Checklist::new(rows.len());
+    let mut decoder = Decoder::default();
     let mut drawn = 0;
     loop {
         let lines = render(rows, footer, &state, height, paint);
@@ -302,7 +376,7 @@ fn checklist(
         terminal.write_all(frame.as_bytes())?;
         terminal.flush()?;
         drawn = lines.len();
-        let keys = raw.keys(&mut terminal)?;
+        let keys = decoder.feed(&raw.read(&mut terminal)?);
         let answer = keys
             .into_iter()
             .map(|key| state.press(key))
@@ -326,7 +400,8 @@ fn checklist(
 /**
  * The terminal in raw mode, put back as it was when dropped, which a panic does too. Signals
  * are off, so Ctrl-C comes in as a key and quits through the same path. The cursor is hidden
- * and lines do not wrap, so each redraw knows how many lines to go back up
+ * and lines do not wrap, so each redraw knows how many lines to go back up. Bracketed paste is
+ * on, so the terminal marks a paste and the decoder can drop it
  **/
 #[derive(Debug)]
 struct Raw {
@@ -354,7 +429,7 @@ impl Raw {
             return Err(io::Error::last_os_error());
         }
         let mut out = terminal;
-        let _ = out.write_all(b"\x1b[?25l\x1b[?7l");
+        let _ = out.write_all(b"\x1b[?25l\x1b[?7l\x1b[?2004h");
         Ok(Self { fd, saved })
     }
 
@@ -375,10 +450,10 @@ impl Raw {
         }
     }
 
-    fn keys(&self, terminal: &mut File) -> io::Result<Vec<Key>> {
+    fn read(&self, terminal: &mut File) -> io::Result<Vec<u8>> {
         let mut bytes = [0_u8; 64];
         let mut read = terminal.read(&mut bytes)?;
-        if bytes[..read] == [0x1b] {
+        if bytes.get(..read) == Some(&[0x1b][..]) {
             // An arrow key sends its bytes together, an escape alone gets no more
             let mut waiting = libc::pollfd {
                 fd: self.fd,
@@ -390,7 +465,7 @@ impl Raw {
                 read += terminal.read(&mut bytes[read..])?;
             }
         }
-        Ok(decode(&bytes[..read]))
+        Ok(bytes.get(..read).unwrap_or_default().to_vec())
     }
 }
 
@@ -400,7 +475,7 @@ impl Drop for Raw {
         unsafe {
             libc::tcsetattr(self.fd, libc::TCSAFLUSH, &raw const self.saved);
         }
-        let restore = b"\x1b[?25h\x1b[?7h";
+        let restore = b"\x1b[?25h\x1b[?7h\x1b[?2004l";
         // SAFETY: the buffer is live for the length given
         unsafe {
             libc::write(self.fd, restore.as_ptr().cast(), restore.len());
@@ -505,6 +580,10 @@ mod tests {
         assert_eq!(state.press(Key::Confirm), Answer::Taken(vec![]));
     }
 
+    fn feed(bytes: &[u8]) -> Vec<Key> {
+        Decoder::default().feed(bytes)
+    }
+
     #[test]
     fn bytes_become_keys() {
         for (bytes, key) in [
@@ -519,20 +598,84 @@ mod tests {
             (b"q", Key::Cancel),
             (b"\x03", Key::Cancel),
             (b"", Key::Cancel),
+            (b"3", Key::Row(3)),
+            (b"12", Key::Row(12)),
             (b"\x1b[C", Key::Other),
             (b"x", Key::Other),
         ] {
-            assert_eq!(decode(bytes), [key], "{bytes:?}");
+            assert_eq!(feed(bytes), [key], "{bytes:?}");
         }
     }
 
     #[test]
-    fn one_read_can_hold_several_keys() {
+    fn a_read_of_many_keys_only_moves_or_quits() {
         assert_eq!(
-            decode(b"j \x1b[Bq"),
-            [Key::Down, Key::Toggle, Key::Down, Key::Cancel]
+            feed(b"j \x1b[B3q"),
+            [Key::Down, Key::Down, Key::Row(3), Key::Cancel]
         );
-        assert_eq!(decode(b" \x1b"), [Key::Toggle, Key::Cancel]);
+        assert_eq!(feed(b" \r"), [], "a burst must not tick or confirm");
+        assert_eq!(feed(b" \x1b"), [Key::Cancel]);
+    }
+
+    #[test]
+    fn a_paste_ticks_nothing_and_takes_nothing() {
+        let mut state = Checklist::new(3);
+        let mut decoder = Decoder::default();
+        for key in decoder.feed(b"cargo clean\n") {
+            assert_eq!(state.press(key), Answer::Open, "{key:?}");
+        }
+        assert_eq!(state.press(Key::Confirm), Answer::Taken(vec![]));
+    }
+
+    #[test]
+    fn a_bracketed_paste_is_dropped() {
+        let mut decoder = Decoder::default();
+        assert_eq!(decoder.feed(b"\x1b[200~a\r\x1b[201~"), []);
+        // A paste over three reads, with its end mark split
+        assert_eq!(decoder.feed(b"\x1b[200~ a"), []);
+        assert_eq!(decoder.feed(b"\r\x1b[2"), []);
+        assert_eq!(decoder.feed(b"01~"), []);
+        assert_eq!(
+            decoder.feed(b" "),
+            [Key::Toggle],
+            "keys after the paste count"
+        );
+        assert_eq!(decoder.feed(b"j\x1b[200~\r\x1b[201~"), [Key::Down]);
+    }
+
+    #[test]
+    fn a_number_moves_to_its_row() {
+        let mut state = Checklist::new(3);
+        assert_eq!(state.press(Key::Row(3)), Answer::Open);
+        state.press(Key::Toggle);
+        assert_eq!(state.press(Key::Row(4)), Answer::Open, "no row 4");
+        assert_eq!(state.press(Key::Row(0)), Answer::Open, "rows count from 1");
+        state.press(Key::Down);
+        state.press(Key::Toggle);
+        assert_eq!(state.press(Key::Confirm), Answer::Taken(vec![0, 2]));
+    }
+
+    #[test]
+    fn typing_asks_again_after_a_mistake() {
+        let rows = rows(4);
+        let paint = Paint(Color::Off);
+        let answers = io::Cursor::new("x\n5\n2-3\n");
+        assert_eq!(typed(&rows, &[], answers, false, paint), [1, 2]);
+        let answers = io::Cursor::new("x\n");
+        assert_eq!(
+            typed(&rows, &[], answers, false, paint),
+            Vec::<usize>::new(),
+            "the end of input takes nothing"
+        );
+    }
+
+    #[test]
+    fn no_terminal_takes_nothing() {
+        let missing = Path::new("/nonexistent/tty");
+        assert_eq!(
+            pick(&rows(2), &[], missing, Paint(Color::Off)),
+            Some(vec![])
+        );
     }
 
     #[test]

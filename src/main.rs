@@ -47,7 +47,8 @@ usage: reclaim [-n | --yes] [--force] [--min SIZE] [--days N] [--empty-trash] [n
 
 Measures every step at once, then shows a checklist of the steps that have work.
 Tick the ones to take, then they run at once. Files go to the Trash.
-In the checklist: arrows or j k move, space ticks, a ticks all, enter takes, q quits.
+In the checklist: arrows, j k or a row number move, space ticks, a ticks all,
+enter takes, q quits. A paste never ticks or takes.
 Without a terminal it asks for numbers instead, such as 1 3 5-7, all or none.
 
   -n, --dry-run   print the plan and change nothing
