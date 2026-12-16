@@ -83,19 +83,17 @@ jobs:
   # Built here so nobody installing has to: a formula that builds from source makes Homebrew
   # install its own Rust, also for someone who keeps Rust in rustup. Before the release job, so
   # a macOS runner that never comes delays a release and leaves nothing half published
+  # One job builds both targets, so a release waits for one hosted macOS runner and never gets half
   binaries:
     needs: version
     if: needs.version.outputs.version
     runs-on: macos-latest
     timeout-minutes: 60
-    strategy:
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.1
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       # Stamped before the build, so `reclaim --version` is the version it ships as
       - name: Stamp the version
@@ -107,21 +105,20 @@ jobs:
 
       - name: Build
         env:
-          TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          cargo build --release --target "$TARGET"
-          file "target/$TARGET/release/reclaim"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --target "$target"
+            file "target/$target/release/reclaim"
+            tar -czf "reclaim-$target.tar.gz" -C "target/$target/release" reclaim
+          done
           # The runner is arm64, so only that binary can be run here
-          if [ "$TARGET" = aarch64-apple-darwin ]; then
-            "target/$TARGET/release/reclaim" --version | grep -qx "reclaim $VERSION"
-          fi
-          tar -czf "reclaim-$TARGET.tar.gz" -C "target/$TARGET/release" reclaim
+          target/aarch64-apple-darwin/release/reclaim --version | grep -qx "reclaim $VERSION"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: reclaim-${{ matrix.target }}
-          path: reclaim-${{ matrix.target }}.tar.gz
+          name: reclaim-binaries
+          path: reclaim-*.tar.gz
           if-no-files-found: error
 
   # Publish, tag, release with the binaries attached, formula
