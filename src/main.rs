@@ -4,7 +4,10 @@ mod bin;
 mod cargo;
 mod config;
 mod guard;
+mod outcome;
+mod pick;
 mod plan;
+mod pool;
 mod rustup;
 mod secrets;
 mod size;
@@ -14,11 +17,12 @@ mod worktrees;
 
 use std::{
     cmp::Reverse,
+    collections::HashSet,
     env, fs,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
-    thread,
+    process::{Command, ExitCode, Stdio},
+    ptr,
     time::SystemTime,
 };
 
@@ -27,10 +31,12 @@ use anyhow::{Context, Result, bail};
 use crate::{
     config::{Action, Consent, Step},
     guard::{Guard, Kind},
+    outcome::{Moved, Outcome, Ran, Status},
+    pick::Row,
     plan::{Care, Kept, Plan, Target, Work},
     size::{Human, Size, Tally},
-    ui::{Color, Paint, Spinner},
-    worktrees::{Caution, Landed},
+    ui::{Block, Color, Paint, Spinner},
+    worktrees::{Caution, Landed, Worktree},
 };
 
 const USAGE: &str = "\
@@ -39,10 +45,15 @@ usage: reclaim [-n | --yes] [--force] [--min SIZE] [--days N] [--empty-trash] [n
        reclaim why path
        reclaim --list
 
-Asks before each step. Files go to the Trash.
+Measures every step at once, then shows a checklist of the steps that have work.
+Tick the ones to take, then they run at once. Files go to the Trash.
+In the checklist: arrows, j k or a row number move, space ticks, a ticks all,
+enter takes, q quits. A paste never ticks or takes.
+Without a terminal it asks for numbers instead, such as 1 3 5-7, all or none.
 
   -n, --dry-run   print the plan and change nothing
-  -y, --yes       do every step without asking, except the always-ask and forced ones
+  -y, --yes       take every step with no checklist, except the always-ask and forced ones,
+                  which still need a tick
   -f, --force     also take what holds a key or secret, and merged worktrees with changes,
                   and allow the forced steps, such as hf-cache, when named
       --min SIZE  skip what frees less, such as 500M or 1G
@@ -130,6 +141,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
         names: Vec::new(),
     };
     let mut list = false;
+    let (mut dry_run, mut yes) = (false, false);
     let mut args = args.into_iter().peekable();
     if args.next_if(|arg| arg == "du").is_some() {
         return parse_du(args);
@@ -142,9 +154,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Request::Help),
             "-V" | "--version" => return Ok(Request::Version),
-            "-n" | "--dry-run" => clean.mode = Mode::DryRun,
-            "-y" | "--yes" => clean.mode = Mode::Yes,
-            "--ask" => clean.mode = Mode::Ask,
+            "-n" | "--dry-run" => dry_run = true,
+            "-y" | "--yes" => yes = true,
+            "--ask" => (dry_run, yes) = (false, false),
             "-f" | "--force" => clean.care = Care::Force,
             "--empty-trash" => clean.trash = Trash::Empty,
             "--list" => list = true,
@@ -164,6 +176,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Request> {
             _ => clean.names.push(arg),
         }
     }
+    clean.mode = match (dry_run, yes) {
+        (true, true) => bail!("use one of -n and --yes"),
+        (true, false) => Mode::DryRun,
+        (false, true) => Mode::Yes,
+        (false, false) => Mode::Ask,
+    };
     Ok(if list {
         Request::List
     } else {
@@ -255,54 +273,129 @@ struct Session {
 }
 
 impl Session {
-    /// Says whether to do a step: never on a dry run, on a yes answer when asking.
-    fn agree(&self, consent: Consent, what: &str) -> bool {
-        match (self.mode, consent) {
-            (Mode::DryRun, Consent::AlwaysAsk | Consent::Forced) => {
-                ui::say(&format!("  {} ask to {what}", self.paint.dim("would")));
-                false
-            }
-            (Mode::DryRun, _) => {
-                ui::say(&format!("  {} {what}", self.paint.dim("would")));
-                false
-            }
-            (Mode::Yes, Consent::Default | Consent::OptIn) => {
-                ui::say(&format!("  {} {what}", self.paint.green("+")));
-                true
-            }
-            (Mode::Ask, _) | (Mode::Yes, Consent::AlwaysAsk | Consent::Forced) => {
-                ui::confirm(what, &self.tty, self.paint)
-            }
+    /// What a plan does in a few words, such as `16 items` or the command it runs.
+    fn summary(&self, plan: &Plan) -> String {
+        let home = self.guard.home();
+        match &plan.work {
+            Work::Nothing | Work::Skipped(_) => String::new(),
+            Work::Command(command) => command.clone(),
+            Work::Trash(targets) => match targets.as_slice() {
+                [only] if only.parts.is_empty() => ui::short(&only.path, home),
+                [only] => format!(
+                    "{} items no recent build used in {}",
+                    only.parts.len(),
+                    ui::short(&only.path, home)
+                ),
+                many => format!("{} items", many.len()),
+            },
+            Work::Worktrees(worktrees) => match worktrees.len() {
+                1 => "1 worktree, the branch stays".to_owned(),
+                many => format!("{many} worktrees, the branches stay"),
+            },
         }
     }
 
-    fn kept(&self, path: &Path, why: &str) {
+    /// The line a plan is shown and run under, such as `trash 8.3G rustup-toolchains: 16 items`.
+    fn what(&self, plan: &Plan) -> String {
+        let name = self.paint.bold(&plan.step.name);
+        let summary = self.summary(plan);
+        match plan.size() {
+            Some(size) => format!("trash {} {name}: {summary}", self.paint.size(size)),
+            None => format!("run {name}: {summary}"),
+        }
+    }
+
+    /// The line of a plan in the checklist, with what it keeps and warns about under it. The
+    /// names are padded to `width`, and `shared` leaves room for a `frees` column.
+    fn row(&self, plan: &Plan, width: usize, shared: bool) -> Row {
+        let step = &plan.step;
+        let frees = match plan.size() {
+            Some(size) if size.is_mostly_shared() => format!("frees {}", Human(size.frees)),
+            Some(_) | None => String::new(),
+        };
+        let frees = if shared {
+            format!(" {frees:<13}")
+        } else {
+            String::new()
+        };
+        let size = match plan.size() {
+            Some(size) => self
+                .paint
+                .yellow(&format!("{:>7}{frees}", Human(size.allocated))),
+            None => self.paint.dim(&format!("{:>7}{frees}", "run")),
+        };
+        let forced = if step.consent == Consent::Forced {
+            self.paint.red("forced ")
+        } else {
+            String::new()
+        };
+        let line = format!(
+            "{size}  {}  {forced}{}",
+            self.paint.bold(&format!("{:<width$}", step.name)),
+            self.paint.dim(&self.summary(plan))
+        );
+        let mut below = Block::default();
+        if let Some(note) = &step.note {
+            below.say(&format!("  {}", self.paint.dim(note)));
+        }
+        self.describe_secrets(plan, &mut below);
+        self.describe_kept(step, &plan.kept, &mut below);
+        Row {
+            line,
+            below: below
+                .lines()
+                .into_iter()
+                .map(|line| format!("    {line}"))
+                .collect(),
+        }
+    }
+
+    fn kept(&self, path: &Path, why: &str, outcome: &mut Outcome, out: &mut Block) {
         let kept = self.paint.red("kept");
-        ui::say(&format!(
+        out.say(&format!(
             "  {kept} {}: {why}",
             ui::short(path, self.guard.home())
         ));
+        outcome.kept(Kept {
+            path: path.to_path_buf(),
+            why: why.to_owned(),
+        });
     }
 
-    /// Moves the paths the guard still allows to the Trash, for the step called `name`.
-    fn trash(&self, name: &str, paths: &[&Path], kind: Kind) {
+    /// Moves the paths the guard still allows to the Trash, for the step called `name`, and
+    /// returns the ones that went.
+    fn trash<'a>(
+        &self,
+        name: &str,
+        paths: &[&'a Path],
+        kind: Kind,
+        outcome: &mut Outcome,
+        out: &mut Block,
+    ) -> Vec<&'a Path> {
         let mut allowed: Vec<&Path> = Vec::new();
         for &path in paths {
-            match self.guard.refusal(path, kind) {
-                Some(why) => self.kept(path, why),
-                None if fs::symlink_metadata(path).is_err() => self.kept(path, "it is gone"),
-                None => allowed.push(path),
-            }
+            let why = match self.guard.refusal(path, kind) {
+                Some(why) => why,
+                None if fs::symlink_metadata(path).is_err() => "it is gone",
+                None => {
+                    allowed.push(path);
+                    continue;
+                }
+            };
+            self.kept(path, why, outcome, out);
         }
         if allowed.is_empty() {
-            return;
+            return allowed;
         }
-        if let Err(error) = bin::trash(self.guard.home(), name, &allowed) {
-            ui::say(&format!("  {} {error}", self.paint.red("failed:")));
+        let trashed = bin::trash(self.guard.home(), name, &allowed);
+        if let Some(error) = trashed.error {
+            out.say(&format!("  {} {error}", self.paint.red("failed:")));
+            outcome.failed(error);
         }
+        trashed.moved
     }
 
-    fn describe_targets(&self, targets: &[Target]) {
+    fn describe_targets(&self, targets: &[Target], out: &mut Block) {
         if targets.len() == 1 {
             return;
         }
@@ -318,7 +411,7 @@ impl Session {
                     .paint
                     .dim(&format!(" ({count} items no recent build used)")),
             };
-            ui::say(&format!(
+            out.say(&format!(
                 "      {}  {}{parts}",
                 self.paint.size(target.size),
                 ui::short(&target.path, self.guard.home())
@@ -326,14 +419,46 @@ impl Session {
         }
         let rest = targets.len() - listed.len();
         if rest > 0 && !listed.is_empty() {
-            ui::say(&format!("      and {rest} more"));
+            out.say(&format!("      and {rest} more"));
+        }
+    }
+
+    /// Only a forced plan has these, and the user must see what the force takes.
+    fn describe_secrets(&self, plan: &Plan, out: &mut Block) {
+        let Work::Trash(targets) = &plan.work else {
+            return;
+        };
+        for target in targets.iter().filter(|target| target.secret.is_some()) {
+            let place = ui::short(&target.path, self.guard.home());
+            let warning = self.paint.red("holds a key or secret");
+            out.say(&format!("      {place} {warning}"));
+        }
+    }
+
+    fn describe_worktrees(&self, worktrees: &[(Worktree, Size)], out: &mut Block) {
+        for (worktree, size) in worktrees {
+            let landed = match worktree.landed {
+                Landed::Merged => "merged",
+                Landed::Squashed => "squashed",
+            };
+            let caution = match worktree.caution {
+                None => String::new(),
+                Some(Caution::Changes) => self.paint.red(" has changes"),
+                Some(Caution::Secrets) => self.paint.red(" has an ignored key or secret"),
+            };
+            out.say(&format!(
+                "      {}  {} {}{caution}",
+                self.paint.size(*size),
+                ui::short(&worktree.path, self.guard.home()),
+                self.paint.dim(&format!("({landed} {})", worktree.branch))
+            ));
         }
     }
 
     /// Says what a step matched and left alone, so a refusal is never silent.
-    fn describe_kept(&self, step: &Step, kept: &[Kept]) {
+    fn describe_kept(&self, step: &Step, kept: &[Kept], out: &mut Block) {
         for kept in kept.iter().take(LISTED_TARGETS) {
-            ui::say(&format!(
+            out.say(&format!(
                 "  {} {} {}: {}",
                 self.paint.dim("kept"),
                 self.paint.bold(&step.name),
@@ -343,167 +468,355 @@ impl Session {
         }
         if kept.len() > LISTED_TARGETS {
             let rest = kept.len() - LISTED_TARGETS;
-            ui::say(&format!("  {} and {rest} more", self.paint.dim("kept")));
+            out.say(&format!("  {} and {rest} more", self.paint.dim("kept")));
         }
     }
 
-    fn skipped(&self, step: &Step, why: &str) {
+    fn skipped(&self, step: &Step, why: &str, out: &mut Block) {
         let skipped = self.paint.dim("skipped");
-        ui::say(&format!(
+        out.say(&format!(
             "  {skipped} {}: {}",
             self.paint.bold(&step.name),
             self.paint.dim(why)
         ));
     }
 
-    /// The answer to the question, then the check of the step once more: an app can be opened
-    /// between the plan and the answer.
-    fn go(&self, step: &Step, what: &str) -> bool {
-        if !self.agree(step.consent, what) {
-            return false;
-        }
-        if plan::passes_check(step) {
-            return true;
-        }
-        let why = step
-            .skipped
-            .as_deref()
-            .unwrap_or("its check no longer passes");
-        self.skipped(step, why);
-        false
-    }
-
-    /// Lists the targets, asks, and moves them to the Trash.
-    fn run_trash(&self, step: &Step, targets: &[Target]) {
-        self.describe_targets(targets);
-        // Only a forced plan has these, and the user must see what the force takes
-        for target in targets.iter().filter(|target| target.secret.is_some()) {
-            let place = ui::short(&target.path, self.guard.home());
-            let warning = self.paint.red("holds a key or secret");
-            ui::say(&format!("      {place} {warning}"));
-        }
-        let total = targets.iter().map(|target| target.size).sum();
-        let place = match targets {
-            [only] if only.parts.is_empty() => ui::short(&only.path, self.guard.home()),
-            [only] => format!(
-                "{} items no recent build used in {}",
-                only.parts.len(),
-                ui::short(&only.path, self.guard.home())
-            ),
-            many => format!("{} items", many.len()),
-        };
-        let what = format!(
-            "trash {} {}: {place}",
-            self.paint.size(total),
-            self.paint.bold(&step.name)
-        );
-        if self.go(step, &what) {
-            let mut paths: Vec<&Path> = Vec::new();
-            for target in targets {
-                // A build that started after the plan may use what the plan took
-                let is_building =
-                    cargo::is_target(&target.path) && cargo::is_building(&target.path);
-                if is_building {
-                    self.kept(&target.path, "a build is running in it");
-                } else if target.parts.is_empty() {
-                    paths.push(&target.path);
-                } else {
-                    paths.extend(target.parts.iter().map(|part| &**part));
-                }
-            }
-            self.trash(&step.name, &paths, Kind::Files);
-        }
-    }
-
-    fn run(&self, plan: &Plan) {
+    /// Prints what a plan would do, for a dry run.
+    fn show(&self, plan: &Plan, out: &mut Block) {
         let step = &plan.step;
-        self.describe_kept(step, &plan.kept);
+        self.describe_kept(step, &plan.kept, out);
         match &plan.work {
             Work::Nothing => return,
             Work::Skipped(why) => {
-                self.skipped(step, why);
+                self.skipped(step, why, out);
                 return;
             }
             Work::Command(_) | Work::Trash(_) | Work::Worktrees(_) => {}
         }
         if let Some(note) = &step.note {
-            ui::say(&format!("  {}", self.paint.dim(note)));
+            out.say(&format!("  {}", self.paint.dim(note)));
+        }
+        match &plan.work {
+            Work::Trash(targets) => {
+                self.describe_targets(targets, out);
+                self.describe_secrets(plan, out);
+            }
+            Work::Worktrees(worktrees) => self.describe_worktrees(worktrees, out),
+            Work::Nothing | Work::Skipped(_) | Work::Command(_) => {}
+        }
+        let would = match step.consent {
+            Consent::AlwaysAsk | Consent::Forced => "would need a tick to",
+            Consent::Default | Consent::OptIn => "would",
+        };
+        out.say(&format!("  {} {}", self.paint.dim(would), self.what(plan)));
+    }
+
+    /**
+     * Runs the plans and returns what each did. Steps that only move paths run at once, those
+     * whose paths nest one in another in one thread, the inner ones first. Worktrees and commands
+     * run after them one at a time, since a command such as `git cow cleanup` can touch the same
+     * repositories as the worktrees step
+     **/
+    fn run(&self, plans: &[&Plan]) -> Vec<Outcome> {
+        let one = |plan: &Plan| {
+            let mut out = Block::default();
+            let outcome = self.execute(plan, &mut out);
+            out.print();
+            outcome
+        };
+        let (parallel, serial): (Vec<&Plan>, Vec<&Plan>) = plans
+            .iter()
+            .partition(|plan| matches!(plan.work, Work::Trash(_)));
+        let paths: Vec<Vec<&Path>> = parallel.iter().map(|plan| plan.paths()).collect();
+        let groups: Vec<Vec<&Plan>> = plan::nested(&paths)
+            .into_iter()
+            .map(|group| {
+                group
+                    .into_iter()
+                    .filter_map(|index| parallel.get(index).copied())
+                    .collect()
+            })
+            .collect();
+        let mut outcomes: Vec<Outcome> = pool::map(&groups, pool::RUNNERS, |group| {
+            group.iter().map(|plan| one(plan)).collect::<Vec<Outcome>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        outcomes.extend(serial.into_iter().map(one));
+        outcomes
+    }
+
+    /// Does what the plan says, after its check once more: an app can be opened between the
+    /// plan and the run.
+    fn execute(&self, plan: &Plan, out: &mut Block) -> Outcome {
+        let step = &plan.step;
+        let mut outcome = Outcome::new(&step.name);
+        out.say(&format!("{} {}", self.paint.green("+"), self.what(plan)));
+        if !plan::passes_check(step) {
+            let why = step
+                .skipped
+                .as_deref()
+                .unwrap_or("its check no longer passes");
+            self.skipped(step, why, out);
+            outcome.skipped(why.to_owned());
+            return outcome;
         }
         match &plan.work {
             Work::Nothing | Work::Skipped(_) => {}
-            Work::Command(command) => {
-                let what = format!("run {}: {command}", self.paint.bold(&step.name));
-                if self.go(step, &what) {
-                    run_command(command, self.paint);
-                }
-            }
-            Work::Trash(targets) => self.run_trash(step, targets),
+            Work::Command(command) => outcome.ran(run_command(command, out, self.paint)),
+            Work::Trash(targets) => self.trash_targets(step, targets, &mut outcome, out),
             Work::Worktrees(worktrees) => {
-                for (worktree, size) in worktrees {
-                    let landed = match worktree.landed {
-                        Landed::Merged => "merged",
-                        Landed::Squashed => "squashed",
-                    };
-                    let caution = match worktree.caution {
-                        None => String::new(),
-                        Some(Caution::Changes) => self.paint.red(" has changes"),
-                        Some(Caution::Secrets) => self.paint.red(" has an ignored key or secret"),
-                    };
-                    ui::say(&format!(
-                        "      {}  {} {}{caution}",
-                        self.paint.size(*size),
-                        ui::short(&worktree.path, self.guard.home()),
-                        self.paint.dim(&format!("({landed} {})", worktree.branch))
-                    ));
-                }
-                let total = worktrees.iter().map(|(_, size)| *size).sum();
-                let count = match worktrees.len() {
-                    1 => "1 worktree, the branch stays".to_owned(),
-                    many => format!("{many} worktrees, the branches stay"),
-                };
-                let what = format!(
-                    "trash {} {}: {count}",
-                    self.paint.size(total),
-                    self.paint.bold(&step.name)
-                );
-                if self.go(step, &what) {
-                    // Asked again, the answer can come long after the plan. What the plan showed
-                    // may go, anything new to lose keeps the worktree
-                    let mut ready: Vec<&Path> = Vec::new();
-                    for (worktree, _) in worktrees {
-                        let now = worktrees::caution(&worktree.path);
-                        if now.is_none() || now == worktree.caution {
-                            ready.push(&worktree.path);
-                        } else {
-                            self.kept(&worktree.path, "it changed since the plan");
-                        }
-                    }
-                    self.trash(&step.name, &ready, Kind::Worktree);
-                    let mut repositories: Vec<&Path> = worktrees
-                        .iter()
-                        .map(|(worktree, _)| &*worktree.repository)
-                        .collect();
-                    repositories.sort_unstable();
-                    repositories.dedup();
-                    for repository in repositories {
-                        if !worktrees::prune(repository) {
-                            let failed = self.paint.red("failed:");
-                            let place = ui::short(repository, self.guard.home());
-                            ui::say(&format!("  {failed} git worktree prune in {place}"));
-                        }
-                    }
-                }
+                self.trash_worktrees(step, worktrees, &mut outcome, out);
+            }
+        }
+        outcome
+    }
+
+    fn trash_targets(
+        &self,
+        step: &Step,
+        targets: &[Target],
+        outcome: &mut Outcome,
+        out: &mut Block,
+    ) {
+        let mut paths: Vec<&Path> = Vec::new();
+        let mut going: Vec<&Target> = Vec::new();
+        for target in targets {
+            // A build that started after the plan may use what the plan took
+            if cargo::is_target(&target.path) && cargo::is_building(&target.path) {
+                self.kept(&target.path, "a build is running in it", outcome, out);
+                continue;
+            }
+            if target.parts.is_empty() {
+                paths.push(&target.path);
+            } else {
+                paths.extend(target.parts.iter().map(|part| &**part));
+            }
+            going.push(target);
+        }
+        let moved: HashSet<&Path> = self
+            .trash(&step.name, &paths, Kind::Files, outcome, out)
+            .into_iter()
+            .collect();
+        for moved in moved_targets(&going, &moved) {
+            outcome.moved(moved);
+        }
+    }
+
+    fn trash_worktrees(
+        &self,
+        step: &Step,
+        worktrees: &[(Worktree, Size)],
+        outcome: &mut Outcome,
+        out: &mut Block,
+    ) {
+        // What the plan showed may go, anything new to lose since then keeps the worktree
+        let mut ready: Vec<&Path> = Vec::new();
+        for (worktree, _) in worktrees {
+            let now = worktrees::caution(&worktree.path);
+            if now.is_none() || now == worktree.caution {
+                ready.push(&worktree.path);
+            } else {
+                self.kept(&worktree.path, "it changed since the plan", outcome, out);
+            }
+        }
+        let moved = self.trash(&step.name, &ready, Kind::Worktree, outcome, out);
+        for (worktree, size) in worktrees {
+            if moved.contains(&&*worktree.path) {
+                outcome.moved(Moved {
+                    path: worktree.path.clone(),
+                    size: *size,
+                    items: 1,
+                    total: 1,
+                });
+            }
+        }
+        let mut repositories: Vec<&Path> = worktrees
+            .iter()
+            .map(|(worktree, _)| &*worktree.repository)
+            .collect();
+        repositories.sort_unstable();
+        repositories.dedup();
+        for repository in repositories {
+            if !worktrees::prune(repository) {
+                let place = ui::short(repository, self.guard.home());
+                out.say(&format!(
+                    "  {} git worktree prune in {place}",
+                    self.paint.red("failed:")
+                ));
+                outcome.failed(format!("git worktree prune in {place}"));
             }
         }
     }
+
+    /// The dim lines under the checklist: what the steps with no work kept, and which steps
+    /// had nothing to do or were skipped.
+    fn footer(&self, idle: &[&Plan], quiet: &[String]) -> Vec<String> {
+        let mut out = Block::default();
+        for plan in idle {
+            self.describe_kept(&plan.step, &plan.kept, &mut out);
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let nothing: Vec<&str> = idle
+            .iter()
+            .filter(|plan| plan.work == Work::Nothing)
+            .map(|plan| plan.step.name.as_str())
+            .chain(quiet.iter().map(String::as_str))
+            .collect();
+        if !nothing.is_empty() {
+            parts.push(format!("nothing to do: {}", nothing.join(", ")));
+        }
+        let skipped: Vec<String> = idle
+            .iter()
+            .filter_map(|plan| match &plan.work {
+                Work::Skipped(why) => Some(format!("{} ({why})", plan.step.name)),
+                Work::Nothing | Work::Command(_) | Work::Trash(_) | Work::Worktrees(_) => None,
+            })
+            .collect();
+        if !skipped.is_empty() {
+            parts.push(format!("skipped: {}", skipped.join(", ")));
+        }
+        if !parts.is_empty() {
+            out.say(&self.paint.dim(&parts.join("  ")));
+        }
+        out.lines()
+    }
+
+    /// The plans to run: with --yes every one that needs no question, and the ones ticked in
+    /// the checklist. `None` when the user quits it.
+    fn choose<'a>(
+        &self,
+        plans: &'a [Plan],
+        quiet: &[String],
+        ask: impl FnOnce(&[Row], &[String]) -> Option<Vec<usize>>,
+    ) -> Option<Vec<&'a Plan>> {
+        let (work, idle): (Vec<&Plan>, Vec<&Plan>) = plans.iter().partition(|plan| {
+            matches!(
+                plan.work,
+                Work::Command(_) | Work::Trash(_) | Work::Worktrees(_)
+            )
+        });
+        let footer = self.footer(&idle, quiet);
+        let (mut taken, asked): (Vec<&Plan>, Vec<&Plan>) = match self.mode {
+            Mode::Yes => work
+                .into_iter()
+                .partition(|plan| matches!(plan.step.consent, Consent::Default | Consent::OptIn)),
+            Mode::Ask | Mode::DryRun => (Vec::new(), work),
+        };
+        if asked.is_empty() {
+            for line in &footer {
+                ui::say(line);
+            }
+        } else {
+            if !taken.is_empty() {
+                ui::say(&format!(
+                    "{} run with --yes, tick the ones that ask first:",
+                    match taken.len() {
+                        1 => "1 step".to_owned(),
+                        many => format!("{many} steps"),
+                    }
+                ));
+            }
+            let width = asked.iter().map(|plan| plan.step.name.len()).max();
+            let shared = asked
+                .iter()
+                .any(|plan| plan.size().is_some_and(Size::is_mostly_shared));
+            let rows: Vec<Row> = asked
+                .iter()
+                .map(|plan| self.row(plan, width.unwrap_or(0), shared))
+                .collect();
+            let picked = ask(&rows, &footer)?;
+            taken.extend(
+                picked
+                    .into_iter()
+                    .filter_map(|index| asked.get(index).copied()),
+            );
+        }
+        // Back in the order of the plans, the largest first
+        taken.sort_by_key(|taken| plans.iter().position(|plan| ptr::eq(plan, *taken)));
+        if taken.is_empty() {
+            ui::say("  nothing to clean");
+            return Some(taken);
+        }
+        let sizes: Vec<Size> = taken.iter().filter_map(|plan| plan.size()).collect();
+        let commands = taken.len() - sizes.len();
+        let mut parts: Vec<String> = Vec::new();
+        match sizes.len() {
+            0 => {}
+            1 => parts.push(format!("{} from 1 step", self.paint.size(sizes[0]))),
+            many => parts.push(format!(
+                "{} from {many} steps",
+                self.paint.size(sizes.into_iter().sum())
+            )),
+        }
+        match commands {
+            0 => {}
+            1 => parts.push("1 command".to_owned()),
+            many => parts.push(format!("{many} commands")),
+        }
+        ui::say(&format!(
+            "{} {}",
+            self.paint.bold("taking"),
+            parts.join(" and ")
+        ));
+        Some(taken)
+    }
 }
 
-fn run_command(command: &str, paint: Paint) {
-    let status = Command::new("sh").args(["-c", command]).status();
-    match status {
-        Ok(status) if status.success() => {}
-        Ok(status) => ui::say(&format!("  {} {command} ({status})", paint.red("failed:"))),
-        Err(error) => ui::say(&format!("  {} {command} ({error})", paint.red("failed:"))),
+/// The targets with at least one path in `moved`, each with how many of its paths went.
+fn moved_targets(targets: &[&Target], moved: &HashSet<&Path>) -> Vec<Moved> {
+    let mut found: Vec<Moved> = Vec::new();
+    for target in targets {
+        let (items, total) = if target.parts.is_empty() {
+            (usize::from(moved.contains(&*target.path)), 1)
+        } else {
+            let items = target
+                .parts
+                .iter()
+                .filter(|part| moved.contains(&***part))
+                .count();
+            (items, target.parts.len())
+        };
+        if items > 0 {
+            found.push(Moved {
+                path: target.path.clone(),
+                size: target.size,
+                items,
+                total,
+            });
+        }
+    }
+    found
+}
+
+/// Runs a command with its output held back for the block of its step.
+fn run_command(command: &str, out: &mut Block, paint: Paint) -> Ran {
+    let output = Command::new("sh")
+        .args(["-c", command])
+        .stdin(Stdio::null())
+        .output();
+    let status = match output {
+        Ok(output) => {
+            let printed = String::from_utf8_lossy(&output.stdout);
+            let errors = String::from_utf8_lossy(&output.stderr);
+            for line in printed.lines().chain(errors.lines()) {
+                out.say(&format!("      {}", paint.dim(line)));
+            }
+            if output.status.success() {
+                Status::Succeeded
+            } else {
+                Status::Failed(output.status.to_string())
+            }
+        }
+        Err(error) => Status::Failed(error.to_string()),
+    };
+    if let Status::Failed(why) = &status {
+        out.say(&format!("  {} {command} ({why})", paint.red("failed:")));
+    }
+    Ran {
+        command: command.to_owned(),
+        status,
     }
 }
 
@@ -574,7 +887,11 @@ fn du(depth: Depth, shown: Rows, paths: &[PathBuf], home: &Path, paint: Paint) {
     }
 
     let label = |entry: &Path| ui::short(entry, home);
-    let spinner = Spinner::start(listed.iter().map(|entry| label(entry)).collect(), paint);
+    let spinner = Spinner::start(
+        listed.iter().map(|entry| label(entry)).collect(),
+        "entries",
+        paint,
+    );
     for entry in listed {
         let tally = Tally::of(&entry);
         spinner.done(&label(&entry));
@@ -661,6 +978,17 @@ fn why(path: &Path, steps: &[Step], guard: &Guard, paint: Paint) {
     }
 }
 
+/// How early a step is planned: walks over many folders first, commands last.
+fn walk_rank(action: &Action) -> u8 {
+    match action {
+        Action::Worktrees { .. } | Action::Cargo { .. } => 0,
+        Action::Toolchains { .. } => 1,
+        Action::Trash { age: Some(_), .. } => 2,
+        Action::Trash { age: None, .. } => 3,
+        Action::Run(_) => 4,
+    }
+}
+
 fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     let mut steps = select(steps, &request.names, request.care == Care::Force)?;
     if let Some(days) = request.days {
@@ -680,26 +1008,29 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     let before = free_text(home);
     let now = SystemTime::now();
 
-    let spinner = Spinner::start(steps.iter().map(|step| step.name.clone()).collect(), paint);
-    let mut plans: Vec<Plan> = thread::scope(|scope| {
-        let spinner = &spinner;
-        let workers: Vec<_> = steps
-            .iter()
-            .map(|step| {
-                scope.spawn(move || {
-                    let plan = plan::plan(step, &session.guard, now, request.care);
-                    spinner.done(&step.name);
-                    plan
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .filter_map(|worker| worker.join().expect("a planning thread panicked"))
-            .collect()
+    let names = steps.iter().map(|step| step.name.clone()).collect();
+    let spinner = Spinner::start(names, "steps", paint);
+    // The long walks start first, so none of them waits behind a quick step for a thread
+    let mut order: Vec<(usize, &Step)> = steps.iter().enumerate().collect();
+    order.sort_by_key(|(_, step)| walk_rank(&step.action));
+    let mut planned = pool::map(&order, pool::planners(), |&(index, step)| {
+        let plan = plan::plan(step, &session.guard, now, request.care);
+        spinner.done(&step.name);
+        (index, plan)
     });
     spinner.finish();
+    planned.sort_by_key(|(index, _)| *index);
+    let planned = planned.into_iter().map(|(_, plan)| plan);
 
+    // Steps with nothing at all are only named, in the footer of the checklist
+    let mut quiet: Vec<String> = Vec::new();
+    let mut plans: Vec<Plan> = Vec::new();
+    for (step, plan) in steps.iter().zip(planned) {
+        match plan {
+            Some(plan) => plans.push(plan),
+            None => quiet.push(step.name.clone()),
+        }
+    }
     // Largest first, commands last since their effect is not known ahead
     plans.retain(|plan| plan.size().is_none_or(|size| size.allocated >= request.min));
     plans.sort_by_key(|plan| {
@@ -707,36 +1038,53 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
         (frees.is_none(), Reverse(frees))
     });
 
-    ui::say(&format!("\n{}", paint.title("Reclaiming")));
-    if plans.is_empty() {
-        ui::say("  nothing to clean");
-    }
-    for plan in &plans {
-        session.run(plan);
+    if session.mode == Mode::DryRun {
+        ui::say(&format!("\n{}", paint.title("Reclaiming")));
+        if plans.is_empty() {
+            ui::say("  nothing to clean");
+        }
+        for plan in &plans {
+            let mut out = Block::default();
+            session.show(plan, &mut out);
+            out.print();
+        }
+        ui::say("");
+        let note = paint.dim("Dry run, nothing changed.");
+        ui::say(&format!(
+            "{} {}. {note}",
+            paint.bold("free space:"),
+            paint.green(&before)
+        ));
+        say_held(home, paint);
+        return Ok(());
     }
 
+    ui::say(&format!("\n{}", paint.title("Reclaim")));
+    let ask = |rows: &[Row], footer: &[String]| pick::pick(rows, footer, &session.tty, paint);
+    let Some(taken) = session.choose(&plans, &quiet, ask) else {
+        ui::say("Quit, nothing changed.");
+        return Ok(());
+    };
+    let outcomes = session.run(&taken);
+
     // Always a question: the Trash also holds what the user put there
-    if session.mode != Mode::DryRun && request.trash == Trash::Empty {
+    if request.trash == Trash::Empty {
         let items = fs::read_dir(home.join(".Trash")).map_or(0, Iterator::count);
         let what = format!("empty the Trash for good, all {items} items in it");
-        if session.agree(Consent::AlwaysAsk, &what) {
+        if ui::confirm(&what, &session.tty, paint) {
             empty_trash(paint);
         }
     }
 
     ui::say("");
-    let free = paint.bold("free space:");
-    if session.mode == Mode::DryRun {
-        let note = paint.dim("Dry run, nothing changed.");
-        ui::say(&format!("{free} {}. {note}", paint.green(&before)));
-    } else {
-        ui::say(&format!(
-            "{free} {before} before, {} now",
-            paint.green(&free_text(home))
-        ));
-        if request.trash == Trash::Keep {
-            ui::say("Empty the Trash to release what was moved there, or pass --empty-trash.");
-        }
+    ui::say(&Outcome::tally(&outcomes, paint));
+    ui::say(&format!(
+        "{} {before} before, {} now",
+        paint.bold("free space:"),
+        paint.green(&free_text(home))
+    ));
+    if request.trash == Trash::Keep {
+        ui::say("Empty the Trash to release what was moved there, or pass --empty-trash.");
     }
     say_held(home, paint);
     Ok(())
@@ -818,6 +1166,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Mutex, thread, time::Duration};
+
     use super::*;
 
     fn step(name: &str, group: Option<&str>, consent: Consent) -> Step {
@@ -865,6 +1215,162 @@ mod tests {
         assert!(parse_args(args("--bogus")).is_err());
         assert!(parse_args(args("--min")).is_err());
         assert!(parse_args(args("--min big")).is_err());
+    }
+
+    #[test]
+    fn a_dry_run_and_yes_cannot_go_together() {
+        for text in ["-n -y", "--yes --dry-run", "-y caches -n"] {
+            let error = parse_args(args(text)).unwrap_err();
+            assert_eq!(error.to_string(), "use one of -n and --yes", "{text}");
+        }
+        let Request::Clean(clean) = parse_args(args("-y")).unwrap() else {
+            panic!("expected a clean request");
+        };
+        assert_eq!(clean.mode, Mode::Yes);
+    }
+
+    #[test]
+    fn steps_that_run_at_once_print_one_block_each() {
+        let sink: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        let steps: Vec<u64> = (0..8).collect();
+        pool::map(&steps, pool::RUNNERS, |step| {
+            let mut out = Block::default();
+            for line in 0..5 {
+                out.say(&format!("step {step} line {line}"));
+                thread::sleep(Duration::from_millis(1 + (step + line) % 3));
+            }
+            out.write_to(&mut *sink.lock().unwrap()).unwrap();
+        });
+        let printed = String::from_utf8(sink.into_inner().unwrap()).unwrap();
+        let lines: Vec<&str> = printed.lines().collect();
+        assert_eq!(lines.len(), 40, "{printed}");
+        for block in lines.chunks(5) {
+            let step = block[0].split(' ').nth(1).unwrap();
+            for (line, text) in block.iter().enumerate() {
+                assert_eq!(*text, format!("step {step} line {line}"), "{printed}");
+            }
+        }
+    }
+
+    fn session(mode: Mode) -> Session {
+        Session {
+            mode,
+            guard: Guard::new(PathBuf::from("/Users/someone"), None),
+            tty: PathBuf::from("/nonexistent/tty"),
+            paint: Paint(Color::Off),
+        }
+    }
+
+    fn command_plans() -> Vec<Plan> {
+        [
+            ("uv", Consent::Default),
+            ("templates", Consent::OptIn),
+            ("sessions", Consent::AlwaysAsk),
+            ("hf-cache", Consent::Forced),
+        ]
+        .into_iter()
+        .map(|(name, consent)| Plan {
+            step: step(name, None, consent),
+            work: Work::Command("true".to_owned()),
+            kept: Vec::new(),
+        })
+        .collect()
+    }
+
+    fn plan_names(plans: &[&Plan]) -> Vec<String> {
+        plans.iter().map(|plan| plan.step.name.clone()).collect()
+    }
+
+    #[test]
+    fn yes_takes_only_the_steps_that_need_no_tick() {
+        let plans = command_plans();
+        let mut asked: Vec<String> = Vec::new();
+        let taken = session(Mode::Yes)
+            .choose(&plans, &[], |rows, _| {
+                asked = rows.iter().map(|row| row.line.clone()).collect();
+                Some(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(plan_names(&taken), ["uv", "templates"]);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0].contains("sessions"), "{asked:?}");
+        assert!(
+            asked[1].contains("hf-cache") && asked[1].contains("forced"),
+            "{asked:?}"
+        );
+
+        let taken = session(Mode::Yes)
+            .choose(&plans, &[], |_, _| Some(vec![1]))
+            .unwrap();
+        assert_eq!(plan_names(&taken), ["uv", "templates", "hf-cache"]);
+    }
+
+    #[test]
+    fn yes_with_nothing_to_tick_asks_nothing() {
+        let plans = command_plans();
+        let taken = session(Mode::Yes)
+            .choose(&plans[..2], &[], |_, _| {
+                panic!("asked with nothing to tick")
+            })
+            .unwrap();
+        assert_eq!(plan_names(&taken), ["uv", "templates"]);
+    }
+
+    #[test]
+    fn asking_lists_every_step_and_quitting_takes_nothing() {
+        let plans = command_plans();
+        let mut asked = 0;
+        let taken = session(Mode::Ask).choose(&plans, &[], |rows, _| {
+            asked = rows.len();
+            None
+        });
+        assert_eq!(asked, 4);
+        assert!(
+            taken.is_none(),
+            "quitting took {:?}",
+            taken.map(|taken| plan_names(&taken))
+        );
+        let taken = session(Mode::Ask)
+            .choose(&plans, &[], |_, _| Some(Vec::new()))
+            .unwrap();
+        assert!(taken.is_empty(), "nothing ticked took a step");
+    }
+
+    #[test]
+    fn a_moved_target_counts_the_paths_that_went() {
+        let size = Size {
+            allocated: 3,
+            unique: 3,
+            frees: 3,
+        };
+        let whole = Target {
+            path: PathBuf::from("/h/a"),
+            size,
+            secret: None,
+            parts: Vec::new(),
+        };
+        let parts = Target {
+            path: PathBuf::from("/h/target"),
+            size,
+            secret: None,
+            parts: vec![PathBuf::from("/h/target/1"), PathBuf::from("/h/target/2")],
+        };
+        let missed = Target {
+            path: PathBuf::from("/h/b"),
+            ..whole.clone()
+        };
+        let moved: HashSet<&Path> = [Path::new("/h/a"), Path::new("/h/target/2")]
+            .into_iter()
+            .collect();
+        let found = moved_targets(&[&whole, &parts, &missed], &moved);
+        let counts: Vec<(&Path, usize, usize)> = found
+            .iter()
+            .map(|moved| (&*moved.path, moved.items, moved.total))
+            .collect();
+        assert_eq!(
+            counts,
+            [(Path::new("/h/a"), 1, 1), (Path::new("/h/target"), 1, 2)]
+        );
     }
 
     #[test]

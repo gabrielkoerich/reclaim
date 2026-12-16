@@ -18,26 +18,85 @@ const BUNDLE_OVER: usize = 50;
 /// Where reclaim keeps its log, and gathers a bundle before it goes to the Trash.
 const STATE: &str = ".local/state/reclaim";
 
-/// Moves `paths` to the Trash for the step called `name`, and logs each of them.
-pub(crate) fn trash(home: &Path, name: &str, paths: &[&Path]) -> Result<(), String> {
-    if paths.len() > BUNDLE_OVER {
-        let bundle = gather(home, name, paths)?;
-        move_to_trash(&[&bundle])?;
+/// What one call of [`trash`] moved, and the error that stopped it part way.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Trashed<'a> {
+    pub(crate) moved: Vec<&'a Path>,
+    pub(crate) error: Option<String>,
+}
+
+/// Moves `paths` to the Trash for the step called `name`, and logs each one that went.
+pub(crate) fn trash<'a>(home: &Path, name: &str, paths: &[&'a Path]) -> Trashed<'a> {
+    let trashed = if paths.len() > BUNDLE_OVER {
+        trash_bundle(home, name, paths)
     } else {
-        move_to_trash(paths)?;
+        trash_each(paths, move_to_trash)
+    };
+    log(home, &trashed.moved);
+    trashed
+}
+
+/// Gathers the paths into one folder and moves that to the Trash. When the gather stops part
+/// way, what it gathered still goes.
+fn trash_bundle<'a>(home: &Path, name: &str, paths: &[&'a Path]) -> Trashed<'a> {
+    let (bundle, gathered, error) = gather(home, name, paths);
+    if fs::symlink_metadata(&bundle).is_err() {
+        return Trashed {
+            moved: Vec::new(),
+            error,
+        };
     }
-    log(home, paths);
-    Ok(())
+    match move_to_trash(&[&bundle]) {
+        Ok(()) => Trashed {
+            moved: paths.get(..gathered).unwrap_or_default().to_vec(),
+            error,
+        },
+        Err(trash_error) => {
+            let left = format!(
+                "{trash_error}, {gathered} files are left in {}",
+                bundle.display()
+            );
+            let error = match error {
+                Some(error) => format!("{error}. {left}"),
+                None => left,
+            };
+            Trashed {
+                moved: Vec::new(),
+                error: Some(error),
+            }
+        }
+    }
+}
+
+/// Moves the paths with `mover`. When it fails part way, the paths that are gone count as moved.
+fn trash_each<'a>(
+    paths: &[&'a Path],
+    mover: impl FnOnce(&[&Path]) -> Result<(), String>,
+) -> Trashed<'a> {
+    match mover(paths) {
+        Ok(()) => Trashed {
+            moved: paths.to_vec(),
+            error: None,
+        },
+        Err(error) => Trashed {
+            moved: paths
+                .iter()
+                .copied()
+                .filter(|path| fs::symlink_metadata(path).is_err())
+                .collect(),
+            error: Some(error),
+        },
+    }
 }
 
 /**
  * Thousands of old session files would land in the Trash as thousands of loose items, each moved
  * by its own call. They are renamed into one folder first, under the path they had below the home
  * folder, so the Trash gets one item that still shows where each file was. A rename stays on the
- * volume, so it is as cheap as the move to the Trash. When one fails, the files moved so far stay
- * in the folder, and the error says where it is
+ * volume, so it is as cheap as the move to the Trash. Returns the folder, how many of the paths,
+ * in order, are in it, and the error that stopped the gather
  **/
-fn gather(home: &Path, name: &str, paths: &[&Path]) -> Result<PathBuf, String> {
+fn gather(home: &Path, name: &str, paths: &[&Path]) -> (PathBuf, usize, Option<String>) {
     let now = SystemTime::now();
     let seconds = now
         .duration_since(UNIX_EPOCH)
@@ -46,23 +105,21 @@ fn gather(home: &Path, name: &str, paths: &[&Path]) -> Result<PathBuf, String> {
         .join(STATE)
         .join(format!("reclaim {name} {} {seconds}", ui::date(Some(now))));
     for (moved, path) in paths.iter().enumerate() {
-        let below_home = path
-            .strip_prefix(home)
-            .map_err(|_| format!("{} is outside the home folder", path.display()))?;
+        let Ok(below_home) = path.strip_prefix(home) else {
+            let error = format!("{} is outside the home folder", path.display());
+            return (bundle, moved, Some(error));
+        };
         let place = bundle.join(below_home);
         let renamed = place
             .parent()
             .map_or(Ok(()), fs::create_dir_all)
             .and_then(|()| fs::rename(path, &place));
         if let Err(error) = renamed {
-            return Err(format!(
-                "could not move {}: {error}. {moved} files are already in {}",
-                path.display(),
-                bundle.display()
-            ));
+            let error = format!("could not move {}: {error}", path.display());
+            return (bundle, moved, Some(error));
         }
     }
-    Ok(bundle)
+    (bundle, paths.len(), None)
 }
 
 #[cfg(target_os = "macos")]
@@ -80,6 +137,9 @@ fn move_to_trash(_paths: &[&Path]) -> Result<(), String> {
 
 /// Appends the paths to `trashed.log` in the state folder, to trace a mistake.
 fn log(home: &Path, paths: &[&Path]) {
+    if paths.is_empty() {
+        return;
+    }
     let folder = home.join(STATE);
     let today = ui::date(Some(SystemTime::now()));
     let written = fs::create_dir_all(&folder).and_then(|()| {
@@ -87,9 +147,15 @@ fn log(home: &Path, paths: &[&Path]) {
             .create(true)
             .append(true)
             .open(folder.join("trashed.log"))?;
-        paths
-            .iter()
-            .try_for_each(|path| writeln!(log, "{today}\t{}", path.display()))
+        // One write, so steps that run at once never mix their lines
+        let mut lines = String::new();
+        for path in paths {
+            lines.push_str(&today);
+            lines.push('\t');
+            lines.push_str(&path.display().to_string());
+            lines.push('\n');
+        }
+        log.write_all(lines.as_bytes())
     });
     if let Err(error) = written {
         ui::note(&format!(
@@ -115,7 +181,8 @@ mod tests {
         }
         let paths: Vec<&Path> = files.iter().map(|file| &**file).collect();
 
-        let bundle = gather(&home, "sessions", &paths).unwrap();
+        let (bundle, gathered, error) = gather(&home, "sessions", &paths);
+        assert_eq!((gathered, error), (3, None));
         assert!(bundle.starts_with(home.join(STATE)), "{}", bundle.display());
         for index in 0..3 {
             let place = bundle.join(format!(".agent/sessions/day-{index}/log.jsonl"));
@@ -128,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_move_says_where_the_others_went() {
+    fn a_failed_gather_counts_what_it_moved() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
         let first = home.join(".agent/one");
@@ -136,9 +203,32 @@ mod tests {
         fs::write(&first, "kept").unwrap();
         let missing = home.join(".agent/missing");
 
-        let error = gather(&home, "sessions", &[&first, &missing]).unwrap_err();
-        assert!(error.contains("1 files are already in"), "{error}");
+        let (bundle, gathered, error) = gather(&home, "sessions", &[&first, &missing]);
+        assert_eq!(gathered, 1, "the first file moved");
+        assert!(bundle.join(".agent/one").exists(), "{}", bundle.display());
+        let error = error.unwrap();
         assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn a_move_that_fails_part_way_counts_what_went() {
+        let folder = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|index| folder.path().join(format!("{index}")))
+            .collect();
+        for path in &paths {
+            fs::write(path, "x").unwrap();
+        }
+        let paths: Vec<&Path> = paths.iter().map(|path| &**path).collect();
+        let away = folder.path().join("away");
+        // Moves the first path, then fails as the Trash can
+        let trashed = trash_each(&paths, |paths| {
+            fs::rename(paths[0], &away).unwrap();
+            Err("the volume has no Trash".to_owned())
+        });
+        assert_eq!(trashed.moved, [paths[0]]);
+        assert_eq!(trashed.error.as_deref(), Some("the volume has no Trash"));
+        assert_eq!(trash_each(&paths[1..], |_| Ok(())).moved, &paths[1..]);
     }
 
     #[test]
