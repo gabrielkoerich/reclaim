@@ -11,16 +11,19 @@ use std::{
     thread,
     time::SystemTime,
 };
+#[cfg(target_os = "linux")]
+use std::{
+    ffi::CString,
+    fs::File,
+    mem::MaybeUninit,
+    os::{fd::AsRawFd as _, unix::ffi::OsStrExt as _, unix::fs::OpenOptionsExt as _},
+    sync::{OnceLock, PoisonError},
+};
 #[cfg(target_os = "macos")]
 use std::{
     ffi::CString,
     mem::MaybeUninit,
     os::{macos::fs::MetadataExt as _, unix::ffi::OsStrExt},
-};
-#[cfg(target_os = "linux")]
-use std::{
-    fs::File,
-    os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _},
 };
 
 use crate::secrets;
@@ -447,7 +450,7 @@ fn cloned(path: &Path, _metadata: &fs::Metadata) -> Option<Cloned> {
  **/
 #[cfg(target_os = "linux")]
 fn cloned(path: &Path, metadata: &fs::Metadata) -> Option<Cloned> {
-    if metadata.blocks() * BLOCK < CLONE_MIN {
+    if metadata.blocks() * BLOCK < CLONE_MIN || !may_share(path, metadata.dev()) {
         return None;
     }
     let file = File::options()
@@ -462,6 +465,41 @@ fn cloned(path: &Path, metadata: &fs::Metadata) -> Option<Cloned> {
         references: u32::MAX,
         private: allocated.saturating_sub(shared),
     })
+}
+
+/// Whether the filesystem of `path` can share extents, asked once per device. ext4, NFS, FUSE and
+/// tmpfs cannot, so their files are never opened for FIEMAP.
+#[cfg(target_os = "linux")]
+fn may_share(path: &Path, device: u64) -> bool {
+    /// From `linux/magic.h`: btrfs, XFS, bcachefs and OCFS2.
+    const SHARING: [i128; 4] = [0x9123_683E, 0x5846_5342, 0xCA45_1A4E, 0x7461_636F];
+    static KNOWN: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
+
+    let known = KNOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(shares) = known
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&device)
+    {
+        return *shares;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut volume = MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: the path is NUL terminated and `volume` is a live buffer of the right type
+    let status = unsafe { libc::statfs(c_path.as_ptr(), volume.as_mut_ptr()) };
+    if status != 0 {
+        return false;
+    }
+    // SAFETY: statfs returned 0, so it filled the buffer
+    let volume = unsafe { volume.assume_init() };
+    let shares = SHARING.contains(&i128::from(volume.f_type));
+    known
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(device, shares);
+    shares
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -499,7 +537,8 @@ struct Fiemap {
 /// or `None` when nothing is shared or the file system has no FIEMAP.
 #[cfg(target_os = "linux")]
 fn shared_extents(file: &File) -> Option<(u64, u64)> {
-    /// `_IOWR('f', 11, struct fiemap)` from `linux/fs.h`, signed where musl takes an int.
+    /// `_IOWR('f', 11, struct fiemap)` from `linux/fs.h`, signed where musl takes an int. Arches with
+    /// 13 size bits put read and write as 6 at bit 29, which is the same 0xC000_0000.
     #[cfg(target_env = "musl")]
     const FS_IOC_FIEMAP: libc::Ioctl = 0xC020_660B_u32.cast_signed();
     #[cfg(not(target_env = "musl"))]
@@ -536,7 +575,12 @@ fn shared_extents(file: &File) -> Option<(u64, u64)> {
         }
         match extents.last() {
             Some(last) if last.flags & FIEMAP_EXTENT_LAST == 0 => {
-                start = last.logical.saturating_add(last.length);
+                let next = last.logical.saturating_add(last.length);
+                // A reply that does not move forward would ask the same again forever
+                if next <= start {
+                    break;
+                }
+                start = next;
             }
             Some(_) | None => break,
         }
