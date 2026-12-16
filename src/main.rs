@@ -387,12 +387,12 @@ impl Session {
         if allowed.is_empty() {
             return allowed;
         }
-        if let Err(error) = bin::trash(self.guard.home(), name, &allowed) {
+        let trashed = bin::trash(self.guard.home(), name, &allowed);
+        if let Some(error) = trashed.error {
             out.say(&format!("  {} {error}", self.paint.red("failed:")));
             outcome.failed(error);
-            return Vec::new();
         }
-        allowed
+        trashed.moved
     }
 
     fn describe_targets(&self, targets: &[Target], out: &mut Block) {
@@ -505,10 +505,46 @@ impl Session {
             Work::Nothing | Work::Skipped(_) | Work::Command(_) => {}
         }
         let would = match step.consent {
-            Consent::AlwaysAsk | Consent::Forced => "would ask to",
+            Consent::AlwaysAsk | Consent::Forced => "would need a tick to",
             Consent::Default | Consent::OptIn => "would",
         };
         out.say(&format!("  {} {}", self.paint.dim(would), self.what(plan)));
+    }
+
+    /**
+     * Runs the plans and returns what each did. Steps that only move paths run at once, those
+     * whose paths nest one in another in one thread, the inner ones first. Worktrees and commands
+     * run after them one at a time, since a command such as `git cow cleanup` can touch the same
+     * repositories as the worktrees step
+     **/
+    fn run(&self, plans: &[&Plan]) -> Vec<Outcome> {
+        let one = |plan: &Plan| {
+            let mut out = Block::default();
+            let outcome = self.execute(plan, &mut out);
+            out.print();
+            outcome
+        };
+        let (parallel, serial): (Vec<&Plan>, Vec<&Plan>) = plans
+            .iter()
+            .partition(|plan| matches!(plan.work, Work::Trash(_)));
+        let paths: Vec<Vec<&Path>> = parallel.iter().map(|plan| plan.paths()).collect();
+        let groups: Vec<Vec<&Plan>> = plan::nested(&paths)
+            .into_iter()
+            .map(|group| {
+                group
+                    .into_iter()
+                    .filter_map(|index| parallel.get(index).copied())
+                    .collect()
+            })
+            .collect();
+        let mut outcomes: Vec<Outcome> = pool::map(&groups, pool::RUNNERS, |group| {
+            group.iter().map(|plan| one(plan)).collect::<Vec<Outcome>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        outcomes.extend(serial.into_iter().map(one));
+        outcomes
     }
 
     /// Does what the plan says, after its check once more: an app can be opened between the
@@ -563,23 +599,8 @@ impl Session {
             .trash(&step.name, &paths, Kind::Files, outcome, out)
             .into_iter()
             .collect();
-        for target in going {
-            let items = if target.parts.is_empty() {
-                usize::from(moved.contains(&*target.path))
-            } else {
-                target
-                    .parts
-                    .iter()
-                    .filter(|part| moved.contains(&***part))
-                    .count()
-            };
-            if items > 0 {
-                outcome.moved(Moved {
-                    path: target.path.clone(),
-                    size: target.size,
-                    items,
-                });
-            }
+        for moved in moved_targets(&going, &moved) {
+            outcome.moved(moved);
         }
     }
 
@@ -607,6 +628,7 @@ impl Session {
                     path: worktree.path.clone(),
                     size: *size,
                     items: 1,
+                    total: 1,
                 });
             }
         }
@@ -663,7 +685,12 @@ impl Session {
 
     /// The plans to run: with --yes every one that needs no question, and the ones ticked in
     /// the checklist. `None` when the user quits it.
-    fn choose<'a>(&self, plans: &'a [Plan], quiet: &[String]) -> Option<Vec<&'a Plan>> {
+    fn choose<'a>(
+        &self,
+        plans: &'a [Plan],
+        quiet: &[String],
+        ask: impl FnOnce(&[Row], &[String]) -> Option<Vec<usize>>,
+    ) -> Option<Vec<&'a Plan>> {
         let (work, idle): (Vec<&Plan>, Vec<&Plan>) = plans.iter().partition(|plan| {
             matches!(
                 plan.work,
@@ -699,7 +726,7 @@ impl Session {
                 .iter()
                 .map(|plan| self.row(plan, width.unwrap_or(0), shared))
                 .collect();
-            let picked = pick::pick(&rows, &footer, &self.tty, self.paint)?;
+            let picked = ask(&rows, &footer)?;
             taken.extend(
                 picked
                     .into_iter()
@@ -735,6 +762,32 @@ impl Session {
         ));
         Some(taken)
     }
+}
+
+/// The targets with at least one path in `moved`, each with how many of its paths went.
+fn moved_targets(targets: &[&Target], moved: &HashSet<&Path>) -> Vec<Moved> {
+    let mut found: Vec<Moved> = Vec::new();
+    for target in targets {
+        let (items, total) = if target.parts.is_empty() {
+            (usize::from(moved.contains(&*target.path)), 1)
+        } else {
+            let items = target
+                .parts
+                .iter()
+                .filter(|part| moved.contains(&***part))
+                .count();
+            (items, target.parts.len())
+        };
+        if items > 0 {
+            found.push(Moved {
+                path: target.path.clone(),
+                size: target.size,
+                items,
+                total,
+            });
+        }
+    }
+    found
 }
 
 /// Runs a command with its output held back for the block of its step.
@@ -1007,16 +1060,12 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
     }
 
     ui::say(&format!("\n{}", paint.title("Reclaim")));
-    let Some(taken) = session.choose(&plans, &quiet) else {
+    let ask = |rows: &[Row], footer: &[String]| pick::pick(rows, footer, &session.tty, paint);
+    let Some(taken) = session.choose(&plans, &quiet, ask) else {
         ui::say("Quit, nothing changed.");
         return Ok(());
     };
-    let outcomes = pool::map(&taken, pool::RUNNERS, |plan| {
-        let mut out = Block::default();
-        let outcome = session.execute(plan, &mut out);
-        out.print();
-        outcome
-    });
+    let outcomes = session.run(&taken);
 
     // Always a question: the Trash also holds what the user put there
     if request.trash == Trash::Empty {
@@ -1201,6 +1250,127 @@ mod tests {
                 assert_eq!(*text, format!("step {step} line {line}"), "{printed}");
             }
         }
+    }
+
+    fn session(mode: Mode) -> Session {
+        Session {
+            mode,
+            guard: Guard::new(PathBuf::from("/Users/someone"), None),
+            tty: PathBuf::from("/nonexistent/tty"),
+            paint: Paint(Color::Off),
+        }
+    }
+
+    fn command_plans() -> Vec<Plan> {
+        [
+            ("uv", Consent::Default),
+            ("templates", Consent::OptIn),
+            ("sessions", Consent::AlwaysAsk),
+            ("hf-cache", Consent::Forced),
+        ]
+        .into_iter()
+        .map(|(name, consent)| Plan {
+            step: step(name, None, consent),
+            work: Work::Command("true".to_owned()),
+            kept: Vec::new(),
+        })
+        .collect()
+    }
+
+    fn plan_names(plans: &[&Plan]) -> Vec<String> {
+        plans.iter().map(|plan| plan.step.name.clone()).collect()
+    }
+
+    #[test]
+    fn yes_takes_only_the_steps_that_need_no_tick() {
+        let plans = command_plans();
+        let mut asked: Vec<String> = Vec::new();
+        let taken = session(Mode::Yes)
+            .choose(&plans, &[], |rows, _| {
+                asked = rows.iter().map(|row| row.line.clone()).collect();
+                Some(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(plan_names(&taken), ["uv", "templates"]);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0].contains("sessions"), "{asked:?}");
+        assert!(
+            asked[1].contains("hf-cache") && asked[1].contains("forced"),
+            "{asked:?}"
+        );
+
+        let taken = session(Mode::Yes)
+            .choose(&plans, &[], |_, _| Some(vec![1]))
+            .unwrap();
+        assert_eq!(plan_names(&taken), ["uv", "templates", "hf-cache"]);
+    }
+
+    #[test]
+    fn yes_with_nothing_to_tick_asks_nothing() {
+        let plans = command_plans();
+        let taken = session(Mode::Yes)
+            .choose(&plans[..2], &[], |_, _| {
+                panic!("asked with nothing to tick")
+            })
+            .unwrap();
+        assert_eq!(plan_names(&taken), ["uv", "templates"]);
+    }
+
+    #[test]
+    fn asking_lists_every_step_and_quitting_takes_nothing() {
+        let plans = command_plans();
+        let mut asked = 0;
+        let taken = session(Mode::Ask).choose(&plans, &[], |rows, _| {
+            asked = rows.len();
+            None
+        });
+        assert_eq!(asked, 4);
+        assert!(
+            taken.is_none(),
+            "quitting took {:?}",
+            taken.map(|taken| plan_names(&taken))
+        );
+        let taken = session(Mode::Ask)
+            .choose(&plans, &[], |_, _| Some(Vec::new()))
+            .unwrap();
+        assert!(taken.is_empty(), "nothing ticked took a step");
+    }
+
+    #[test]
+    fn a_moved_target_counts_the_paths_that_went() {
+        let size = Size {
+            allocated: 3,
+            unique: 3,
+            frees: 3,
+        };
+        let whole = Target {
+            path: PathBuf::from("/h/a"),
+            size,
+            secret: None,
+            parts: Vec::new(),
+        };
+        let parts = Target {
+            path: PathBuf::from("/h/target"),
+            size,
+            secret: None,
+            parts: vec![PathBuf::from("/h/target/1"), PathBuf::from("/h/target/2")],
+        };
+        let missed = Target {
+            path: PathBuf::from("/h/b"),
+            ..whole.clone()
+        };
+        let moved: HashSet<&Path> = [Path::new("/h/a"), Path::new("/h/target/2")]
+            .into_iter()
+            .collect();
+        let found = moved_targets(&[&whole, &parts, &missed], &moved);
+        let counts: Vec<(&Path, usize, usize)> = found
+            .iter()
+            .map(|moved| (&*moved.path, moved.items, moved.total))
+            .collect();
+        assert_eq!(
+            counts,
+            [(Path::new("/h/a"), 1, 1), (Path::new("/h/target"), 1, 2)]
+        );
     }
 
     #[test]

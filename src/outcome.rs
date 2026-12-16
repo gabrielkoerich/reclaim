@@ -27,6 +27,8 @@ pub(crate) struct Moved {
     pub(crate) size: Size,
     /// How many paths went: one for a whole target, the count of its parts otherwise.
     pub(crate) items: usize,
+    /// How many paths the plan had for the target. Fewer went when a move failed part way.
+    pub(crate) total: usize,
 }
 
 /// A command that ran.
@@ -71,9 +73,14 @@ impl Outcome {
         self.skipped = Some(why);
     }
 
-    /// The size of what went to the Trash.
+    /// The size of what went to the Trash. A target that went only in part is not counted,
+    /// since the plan measured it whole
     fn moved_size(&self) -> Size {
-        self.moved.iter().map(|moved| moved.size).sum()
+        self.moved
+            .iter()
+            .filter(|moved| moved.items == moved.total)
+            .map(|moved| moved.size)
+            .sum()
     }
 
     /// How many things failed: moves, prunes and the command.
@@ -160,6 +167,7 @@ mod tests {
                 frees: megabytes * MEGABYTE,
             },
             items: 1,
+            total: 1,
         }
     }
 
@@ -192,6 +200,22 @@ mod tests {
             Outcome::tally(&[caches, target, uv, brew, brave], Paint(Color::Off)),
             "moved 4.0M to the Trash from 2 steps, ran 2 commands, kept 1 item, skipped brave, \
              2 failed in brew"
+        );
+    }
+
+    #[test]
+    fn a_target_moved_in_part_adds_no_size() {
+        let mut target = Outcome::new("rust-target");
+        target.moved(moved(5));
+        target.moved(Moved {
+            items: 1,
+            total: 3,
+            ..moved(7)
+        });
+        target.failed("the volume has no Trash".to_owned());
+        assert_eq!(
+            Outcome::tally(&[target], Paint(Color::Off)),
+            "moved 5.0M to the Trash from 1 step, 1 failed in rust-target"
         );
     }
 

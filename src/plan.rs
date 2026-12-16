@@ -69,6 +69,18 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// The paths the plan would move, for a command none.
+    pub(crate) fn paths(&self) -> Vec<&Path> {
+        match &self.work {
+            Work::Command(_) | Work::Nothing | Work::Skipped(_) => Vec::new(),
+            Work::Trash(targets) => targets.iter().map(|target| &*target.path).collect(),
+            Work::Worktrees(worktrees) => worktrees
+                .iter()
+                .map(|(worktree, _)| &*worktree.path)
+                .collect(),
+        }
+    }
+
     /// What the step would free, or `None` for a command, whose effect is not known ahead.
     pub(crate) fn size(&self) -> Option<Size> {
         match &self.work {
@@ -77,6 +89,69 @@ impl Plan {
             Work::Worktrees(worktrees) => Some(worktrees.iter().map(|(_, size)| *size).sum()),
         }
     }
+}
+
+/// Whether a path in `outer` is or holds a path in `inner`.
+fn holds(outer: &HashSet<&Path>, inner: &[&Path]) -> bool {
+    inner
+        .iter()
+        .any(|path| path.ancestors().any(|folder| outer.contains(folder)))
+}
+
+/**
+ * Groups the plans whose paths overlap, given the paths of each plan, as indexes. Two plans
+ * share a group when a path of one is or holds a path of the other, as `claude-jobs` holds the
+ * `tmp` folders of `claude-job-tmp`, so a group runs in one thread and never races itself. In a
+ * group, a plan that holds others comes after them. Groups come in the order of their first plan
+ **/
+pub(crate) fn nested(paths: &[Vec<&Path>]) -> Vec<Vec<usize>> {
+    let sets: Vec<HashSet<&Path>> = paths
+        .iter()
+        .map(|paths| paths.iter().copied().collect())
+        .collect();
+    let count = paths.len();
+    let mut holding: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut group: Vec<usize> = (0..count).collect();
+    for (outer, set) in sets.iter().enumerate() {
+        for (inner, inner_paths) in paths.iter().enumerate() {
+            if outer == inner || !holds(set, inner_paths) {
+                continue;
+            }
+            if let Some(held) = holding.get_mut(outer) {
+                held.push(inner);
+            }
+            // Joins the two groups under the smaller label
+            let (from, to) = match (group.get(outer), group.get(inner)) {
+                (Some(&a), Some(&b)) => (a.max(b), a.min(b)),
+                _ => continue,
+            };
+            for label in &mut group {
+                if *label == from {
+                    *label = to;
+                }
+            }
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for label in 0..count {
+        let mut members: Vec<usize> = (0..count)
+            .filter(|index| group.get(*index) == Some(&label))
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let held = |index: &usize| {
+            holding.get(*index).map_or(0, |held| {
+                held.iter().filter(|inner| members.contains(inner)).count()
+            })
+        };
+        let mut keyed: Vec<(usize, usize)> =
+            members.iter().map(|index| (held(index), *index)).collect();
+        keyed.sort_unstable();
+        members = keyed.into_iter().map(|(_, index)| index).collect();
+        groups.push(members);
+    }
+    groups
 }
 
 /// Plans a step, or returns `None` when it does not apply or has nothing to remove.
@@ -431,6 +506,39 @@ mod tests {
 
     use super::*;
     use crate::config::Consent;
+
+    #[test]
+    fn plans_that_hold_each_other_share_a_group_children_first() {
+        let jobs = [
+            Path::new("/h/.claude/jobs/a"),
+            Path::new("/h/.claude/jobs/b"),
+        ];
+        let tmp = [Path::new("/h/.claude/jobs/b/tmp")];
+        let cache = [Path::new("/h/.cache/x")];
+        let deeper = [Path::new("/h/.claude/jobs/b/tmp/run/1")];
+        let paths = vec![
+            jobs.to_vec(),
+            cache.to_vec(),
+            tmp.to_vec(),
+            Vec::new(),
+            deeper.to_vec(),
+        ];
+        assert_eq!(nested(&paths), [vec![4, 2, 0], vec![1], vec![3]]);
+    }
+
+    #[test]
+    fn plans_apart_each_get_a_group() {
+        let paths = vec![
+            vec![Path::new("/h/a")],
+            vec![Path::new("/h/ab")],
+            vec![Path::new("/h/b")],
+        ];
+        assert_eq!(
+            nested(&paths),
+            [vec![0], vec![1], vec![2]],
+            "/h/a does not hold /h/ab"
+        );
+    }
 
     fn guard(home: &Path) -> Guard {
         Guard::new(home.to_path_buf(), None)
