@@ -87,9 +87,15 @@ fn log(home: &Path, paths: &[&Path]) {
             .create(true)
             .append(true)
             .open(folder.join("trashed.log"))?;
-        paths
-            .iter()
-            .try_for_each(|path| writeln!(log, "{today}\t{}", path.display()))
+        // One write, so steps that run at once never mix their lines
+        let mut lines = String::new();
+        for path in paths {
+            lines.push_str(&today);
+            lines.push('\t');
+            lines.push_str(&path.display().to_string());
+            lines.push('\n');
+        }
+        log.write_all(lines.as_bytes())
     });
     if let Err(error) = written {
         ui::note(&format!(

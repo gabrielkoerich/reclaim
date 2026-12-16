@@ -23,9 +23,9 @@ macOS only for now. Homebrew installs a prebuilt binary for Apple silicon or Int
 ## Clean
 
 ```sh
-reclaim              # ask before each step
+reclaim              # measure every step, tick the ones to take, then run them
 reclaim -n           # print the plan, change nothing
-reclaim --yes        # do every step without asking
+reclaim --yes        # take every step with no checklist
 reclaim --force      # also take what holds a key, a secret or uncommitted work
 reclaim caches uv    # only these steps or groups
 reclaim --min 1G     # skip what frees less
@@ -33,7 +33,17 @@ reclaim --days 3     # use 3 days for every step with an age
 reclaim --list       # list the steps
 ```
 
-Files go to the Trash. Add `--empty-trash` to empty it at the end. The largest steps come first.
+A clean has three stages:
+
+1. Measure. reclaim plans every step at once, up to 8 at a time, and changes nothing.
+2. Pick. A checklist shows each step that has work, largest first: its size, its name and what it takes, with what it keeps under it. Nothing is ticked at first. Arrow keys or `j` and `k` move, space ticks, `a` ticks all, enter takes, and `q` or Esc quits with nothing changed. Steps with nothing to do or skipped are listed under it. After enter, reclaim prints the total it takes and asks nothing more.
+3. Run. The ticked steps run, up to 4 at a time. Each step prints its lines together when it finishes, so the output of two steps never mixes. A step reports what it keeps at run time, such as a target folder where a build started after the plan, or an app opened since.
+
+Without a terminal, the checklist is a typed prompt that takes numbers such as `1 3 5-7`, `all` or `none`. With no `/dev/tty` at all, nothing is taken.
+
+With `--yes`, every step runs without the checklist, except the always-ask steps and the forced ones, which still need a tick. `-n` and `--yes` together are an error.
+
+Files go to the Trash. Add `--empty-trash` to empty it at the end. A command step, such as `brew cleanup`, runs with its output held until it ends.
 
 The built-in steps cover:
 
@@ -45,7 +55,7 @@ The built-in steps cover:
 - Docker's build cache, unavailable simulators, and Xcode's DerivedData and device support files
 - sessions older than 30 days of Claude Code, Codex, opencode and Grok, and the scratch folders of Claude Code background jobs after three days
 
-`simulator-data` runs only when you name it and erases every simulator. `hf-cache` runs only when you name it with `--force`, and it asks even with `--yes`. It takes Hugging Face models downloaded over a month ago, and the cache cannot tell a model in daily use from an unused one.
+`simulator-data` runs only when you name it and erases every simulator. `hf-cache` runs only when you name it with `--force`, it is marked as forced in the checklist, and it needs a tick even with `--yes`. It takes Hugging Face models downloaded over a month ago, and the cache cannot tell a model in daily use from an unused one.
 
 Apple's own caches, such as CloudKit, are never touched. More than 50 files from one step go to the Trash as one folder that keeps their layout.
 
@@ -164,7 +174,7 @@ Other rules:
 - Only a `run` command can delete for good. Everything else goes to the Trash.
 - Every trashed path is written to `~/.local/state/reclaim/trashed.log`.
 - `--empty-trash` always asks first, because the Trash also holds what you put there.
-- Agent session steps always ask, even with `--yes`.
+- Agent session steps always need a tick in the checklist, even with `--yes`.
 - reclaim refuses to run as root, and without a terminal every question is answered no.
 
 ## Develop

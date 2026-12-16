@@ -84,6 +84,37 @@ pub(crate) fn note(line: &str) {
     let _ = writeln!(io::stderr(), "{line}");
 }
 
+/// Lines held back and printed together, so steps that run at once never mix their lines.
+#[derive(Debug, Default)]
+pub(crate) struct Block {
+    lines: Vec<String>,
+}
+
+impl Block {
+    pub(crate) fn say(&mut self, line: &str) {
+        self.lines.push(line.to_owned());
+    }
+
+    pub(crate) fn lines(self) -> Vec<String> {
+        self.lines
+    }
+
+    /// Prints every line under one lock of standard output.
+    pub(crate) fn print(self) {
+        let _ = self.write_to(&mut io::stdout().lock());
+    }
+
+    pub(crate) fn write_to(self, out: &mut impl io::Write) -> io::Result<()> {
+        let mut text = String::new();
+        for line in self.lines {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        out.write_all(text.as_bytes())?;
+        out.flush()
+    }
+}
+
 /// The frames of the loader, one braille dot moving around a cell.
 const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -96,6 +127,8 @@ const SHOWN_PENDING: usize = 3;
 struct Progress {
     stopped: AtomicBool,
     total: usize,
+    /// What is measured, such as `steps`.
+    noun: &'static str,
     pending: Mutex<Vec<String>>,
 }
 
@@ -108,14 +141,15 @@ pub(crate) struct Spinner {
 
 impl Spinner {
     /// Starts the loader. Without a terminal it prints one line and stays quiet.
-    pub(crate) fn start(names: Vec<String>, paint: Paint) -> Self {
+    pub(crate) fn start(names: Vec<String>, noun: &'static str, paint: Paint) -> Self {
         let progress = Arc::new(Progress {
             stopped: AtomicBool::new(false),
             total: names.len(),
+            noun,
             pending: Mutex::new(names),
         });
         if !io::stderr().is_terminal() {
-            note("measuring...");
+            note(&format!("measuring {} {noun}…", progress.total));
             return Self {
                 progress,
                 animation: None,
@@ -175,8 +209,9 @@ fn animate(progress: &Progress, paint: Paint) {
         };
         let frame = paint.title(&frame.to_string());
         let line = format!(
-            "measuring {measured}/{}  {}",
+            "measuring {measured}/{} {}…  {}",
             progress.total,
+            progress.noun,
             paint.dim(&names)
         );
         let _ = write!(error, "\r\x1b[2K{frame} {line}");
@@ -296,6 +331,16 @@ mod tests {
             Paint(Color::On).title("reclaim"),
             "\x1b[1;32mreclaim\x1b[0m"
         );
+    }
+
+    #[test]
+    fn a_block_prints_its_lines_in_one_write() {
+        let mut block = Block::default();
+        block.say("one");
+        block.say("two");
+        let mut out: Vec<u8> = Vec::new();
+        block.write_to(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "one\ntwo\n");
     }
 
     #[test]
