@@ -111,13 +111,114 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "releasing v$V"
 
-  # Prebuilt so Homebrew installs no Rust of its own, both targets in one job on Intel, where GitHub's
-  # arm64 runners dropped three releases for lack of capacity, so a release gets both binaries or none
-  binaries:
+
+  # Publish first: a tag without a crate is worse than a crate without a tag. The release starts
+  # with no assets, so crates.io never waits for a macOS runner, and the binary jobs fill it in
+  publish:
     needs: version
     if: needs.version.outputs.version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      # A re-run after a failed tag finds the crate already there and goes on to tag it
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          status=$(curl -s -o /dev/null -w '%{http_code}' -A "reclaim-release (github.com/${GITHUB_REPOSITORY})" \
+            "https://crates.io/api/v1/crates/reclaim-cli/$VERSION")
+          if [ "$status" = 200 ]; then
+            echo "reclaim-cli $VERSION is already on crates.io"
+            exit 0
+          fi
+          sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
+          cargo publish --allow-dirty
+
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "release v$VERSION already exists"
+            exit 0
+          fi
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes
+
+  # Static musl binaries for Linux. Plain cargo links them with rust-lld, as no dependency builds C
+  # code, so no zig or cross is needed and both targets build on one x86_64 runner
+  linux-binaries:
+    needs: [version, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+
+      # Stamped before the build, so `reclaim --version` is the version it ships as
+      - name: Stamp the version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml
+          grep -m1 '^version' Cargo.toml
+
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+
+      - name: Build
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          for pair in "x86_64-unknown-linux-musl:x86-64:" "aarch64-unknown-linux-musl:ARM aarch64:qemu-aarch64-static"; do
+            target="${pair%%:*}"
+            rest="${pair#*:}"
+            arch="${rest%%:*}"
+            runner="${rest#*:}"
+            bin="target/$target/release/reclaim"
+            cargo build --release --target "$target"
+            info="$(file -b "$bin")"
+            echo "$target: $info"
+            case "$info" in
+              *"$arch"*) ;;
+              *) echo "::error::$target is not built for $arch"; exit 1 ;;
+            esac
+            case "$info" in
+              *"statically linked"* | *"static-pie linked"*) ;;
+              *) echo "::error::$target is not statically linked"; exit 1 ;;
+            esac
+            [ "$($runner "$bin" --version)" = "reclaim $VERSION" ]
+            tar -czf "reclaim-$target.tar.gz" -C "target/$target/release" reclaim
+          done
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: gh release upload "v$VERSION" reclaim-*-linux-musl.tar.gz --clobber
+
+  # Both targets on one Intel runner, as GitHub's arm64 runners dropped three releases for lack of capacity.
+  # With no runner, crates.io and Linux still ship, and re-running the failed jobs adds these and the formula
+  macos-binaries:
+    needs: [version, publish]
     runs-on: macos-15-intel
     timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.1
@@ -150,50 +251,27 @@ jobs:
           # The runner is Intel, so only that binary can be run here
           target/x86_64-apple-darwin/release/reclaim --version | grep -qx "reclaim $VERSION"
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: reclaim-binaries
-          path: reclaim-*.tar.gz
-          if-no-files-found: error
-
-  # Publish, tag, release with the binaries attached, formula
-  release:
-    needs: [version, binaries]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: release
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      # Publish first: a tag without a crate is worse than a crate without a tag, and a retry then tags it
-      - name: Publish to crates.io
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          ls -l artifacts
-          sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
-          cargo publish --allow-dirty
-
-      - name: Tag and release
+      - name: Upload to the release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
-        run: gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes artifacts/*.tar.gz
+        run: gh release upload "v$VERSION" reclaim-*-apple-darwin.tar.gz --clobber
 
-      # Homebrew downloads without the quarantine attribute, so the binaries run with the
-      # ad-hoc signature the linker gives them. A download in a browser would need notarization
+  # Homebrew downloads without the quarantine attribute, so the macOS binaries run with the
+  # ad-hoc signature the linker gives them. A download in a browser would need notarization
+  homebrew:
+    needs: [version, linux-binaries, macos-binaries]
+    runs-on: ubuntu-latest
+    # Its own group, so a formula waiting on a re-run never holds up the next publish
+    concurrency:
+      group: homebrew
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Update the Homebrew formula
         env:
+          GH_TOKEN: ${{ github.token }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
           REPO: ${{ github.repository }}
@@ -204,11 +282,14 @@ jobs:
             exit 0
           fi
 
+          gh release download "v$VERSION" --pattern 'reclaim-*.tar.gz' --dir artifacts --clobber
+          ls -l artifacts
           base="https://github.com/${REPO}/releases/download/v${VERSION}"
           sed "s|^  version \"0.0.0\"|  version \"${VERSION}\"|" Formula/reclaim.rb > formula.rb
 
-          # Each architecture gets the archive built for it, with the checksum of that archive
-          for pair in "ARM:aarch64-apple-darwin" "INTEL:x86_64-apple-darwin"; do
+          # Each platform gets the archive built for it, with the checksum of that archive
+          for pair in "MAC_ARM:aarch64-apple-darwin" "MAC_INTEL:x86_64-apple-darwin" \
+            "LINUX_ARM:aarch64-unknown-linux-musl" "LINUX_INTEL:x86_64-unknown-linux-musl"; do
             key="${pair%%:*}"; target="${pair#*:}"
             file="artifacts/reclaim-${target}.tar.gz"
             [ -f "$file" ] || { echo "::error::missing $file"; exit 1; }
@@ -222,6 +303,13 @@ jobs:
 
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
           mkdir -p tap-repo/Formula
+          # A late re-run of an older release must not take the formula back from a newer one
+          current=$(sed -n 's/^  version "\(.*\)"$/\1/p' tap-repo/Formula/reclaim.rb 2>/dev/null || true)
+          if [ -n "$current" ] && [ "$current" != "$VERSION" ] &&
+            [ "$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -n1)" = "$current" ]; then
+            echo "the tap already has v$current, newer than v$VERSION"
+            exit 0
+          fi
           cp formula.rb tap-repo/Formula/reclaim.rb
           git -C tap-repo config user.name "github-actions[bot]"
           git -C tap-repo config user.email "github-actions[bot]@users.noreply.github.com"
