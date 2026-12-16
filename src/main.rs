@@ -390,11 +390,13 @@ impl Session {
         if self.go(step, &what) {
             let mut paths: Vec<&Path> = Vec::new();
             for target in targets {
-                if target.parts.is_empty() {
-                    paths.push(&target.path);
-                } else if cargo::is_building(&target.path) {
-                    // A build that started after the plan may use what the plan took
+                // A build that started after the plan may use what the plan took
+                let is_building =
+                    cargo::is_target(&target.path) && cargo::is_building(&target.path);
+                if is_building {
                     self.kept(&target.path, "a build is running in it");
+                } else if target.parts.is_empty() {
+                    paths.push(&target.path);
                 } else {
                     paths.extend(target.parts.iter().map(|part| &**part));
                 }

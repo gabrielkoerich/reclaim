@@ -64,12 +64,15 @@ impl Guard {
             let is_glob = folder
                 .to_str()
                 .is_some_and(|text| text.contains(['*', '?', '[']));
-            let matched: Vec<PathBuf> = match folder.to_str() {
+            // The literal path stays too, so a name such as `[2024] Trip` or a broken pattern
+            // still protects the folder it names
+            let mut matched: Vec<PathBuf> = match folder.to_str() {
                 Some(pattern) if is_glob => glob::glob(pattern)
                     .map(|paths| paths.flatten().collect())
                     .unwrap_or_default(),
-                _ => vec![folder],
+                _ => Vec::new(),
             };
+            matched.push(folder);
             for folder in matched {
                 // Resolved when it exists, so a path reached through a symlink still matches
                 self.protected.push(folder.canonicalize().unwrap_or(folder));
@@ -290,6 +293,23 @@ mod tests {
             guard.refusal(&home.join("vision/sets/one"), Kind::Files),
             why
         );
+    }
+
+    #[test]
+    fn a_bracket_in_a_name_or_a_broken_pattern_still_protects_the_folder() {
+        let (_disk, guard) = home();
+        let home = guard.home().to_path_buf();
+        fs::create_dir_all(home.join("media/[2024] Trip/raw")).unwrap();
+        fs::create_dir_all(home.join("vault[/keys")).unwrap();
+        let protect = ["~/media/[2024] Trip".to_owned(), "~/vault[".to_owned()];
+        let guard = guard.protecting(&protect);
+        let why = Some("it is protected in your steps file");
+
+        assert_eq!(
+            guard.refusal(&home.join("media/[2024] Trip/raw"), Kind::Files),
+            why
+        );
+        assert_eq!(guard.refusal(&home.join("vault[/keys"), Kind::Files), why);
     }
 
     #[test]

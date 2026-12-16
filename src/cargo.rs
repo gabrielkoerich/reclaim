@@ -94,19 +94,29 @@ pub(crate) fn sweep(target: &Path, cutoff: SystemTime) -> Sweep {
         return Sweep::Building;
     }
 
-    let mut parts: Vec<PathBuf> = Vec::new();
-    let mut known = false;
-    let mut in_use = false;
-    for profile in &profiles {
+    // A build for another target links proc macros and build scripts from the host profile,
+    // so the units of every profile are read before any is judged
+    let mut all: Vec<(usize, Unit)> = Vec::new();
+    for (index, profile) in profiles.iter().enumerate() {
         let Some(units) = units(profile) else {
             return Sweep::Unknown;
         };
-        known |= !units.is_empty();
-        let live = live(&units, cutoff);
-        in_use |= live.contains(&true);
+        all.extend(units.into_iter().map(|unit| (index, unit)));
+    }
+    let (owners, units): (Vec<usize>, Vec<Unit>) = all.into_iter().unzip();
+    let known = !units.is_empty();
+    let live = live(&units, cutoff);
+    let mut in_use = live.contains(&true);
 
+    let mut parts: Vec<PathBuf> = Vec::new();
+    for (index, profile) in profiles.iter().enumerate() {
         let mut dead_tags: HashSet<&str> = HashSet::new();
-        for (unit, _) in units.iter().zip(&live).filter(|(_, live)| !**live) {
+        let dead = units
+            .iter()
+            .zip(&live)
+            .zip(&owners)
+            .filter(|((_, live), owner)| !**live && **owner == index);
+        for ((unit, _), _) in dead {
             parts.extend(unit.paths.iter().cloned());
             dead_tags.extend(unit.tag.as_deref());
         }
@@ -127,10 +137,12 @@ pub(crate) fn sweep(target: &Path, cutoff: SystemTime) -> Sweep {
         }
     }
 
+    // Bench baselines, test data and packaged crates are no units, yet a recent one is in use
+    let is_untouched = || newest_file(target).is_none_or(|newest| newest < cutoff);
     match (known, in_use) {
         (false, _) => Sweep::Unknown,
-        (true, false) => Sweep::Whole,
-        (true, true) => Sweep::Parts(parts),
+        (true, false) if is_untouched() => Sweep::Whole,
+        (true, _) => Sweep::Parts(parts),
     }
 }
 
@@ -455,7 +467,8 @@ mod tests {
         let now = SystemTime::now();
         let target = target(root.path());
         let debug = target.join("debug");
-        write(&debug.join(".cargo-lock"), "", 0, now);
+        write(&target.join(TAG), CARGO_TAG, 60, now);
+        write(&debug.join(".cargo-lock"), "", 60, now);
         assert_eq!(
             sweep(&target, now - DAY * 14),
             Sweep::Unknown,
@@ -467,8 +480,42 @@ mod tests {
         assert_eq!(sweep(&target, now - DAY * 14), Sweep::Whole);
         assert_eq!(sweep(&target, now - DAY * 90), Sweep::Parts(Vec::new()));
 
+        // A recent bench baseline keeps the folder, the old unit still goes
+        write(&target.join("criterion/base/estimates.json"), "", 0, now);
+        assert_eq!(
+            sorted(sweep(&target, now - DAY * 14)),
+            slice::from_ref(&unit)
+        );
+        fs::remove_dir_all(target.join("criterion")).unwrap();
+
         write(&unit.join("lib-x.json"), "not json", 60, now);
         assert_eq!(sweep(&target, now - DAY * 14), Sweep::Unknown);
+    }
+
+    #[test]
+    fn a_build_for_another_target_keeps_the_host_units_it_uses() {
+        let root = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let target = target(root.path());
+        let host = target.join("debug");
+        let wasm = target.join("wasm32-unknown-unknown/debug");
+        write(&host.join(".cargo-lock"), "", 0, now);
+        write(&wasm.join(".cargo-lock"), "", 0, now);
+
+        // app for wasm was compiled today with serde_derive, which lives in the host profile
+        fingerprint(
+            &wasm.join(".fingerprint/app-aaaaaaaaaaaaaaaa"),
+            1,
+            &[2],
+            0,
+            now,
+        );
+        let derive = host.join(".fingerprint/serde_derive-bbbbbbbbbbbbbbbb");
+        fingerprint(&derive, 2, &[], 60, now);
+        let unused = host.join(".fingerprint/old-cccccccccccccccc");
+        fingerprint(&unused, 3, &[], 60, now);
+
+        assert_eq!(sorted(sweep(&target, now - DAY * 14)), [unused]);
     }
 
     #[test]
