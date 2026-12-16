@@ -13,7 +13,7 @@ use glob::MatchOptions;
 
 use crate::{
     cargo::{self, Sweep},
-    config::{Action, Age, Each, Step},
+    config::{Action, Age, Each, Step, expand},
     guard::{Guard, Kind},
     rustup,
     size::{self, Size, Tally},
@@ -418,9 +418,26 @@ fn plan_trash(mut targets: Vec<Target>, guard: &Guard, care: Care) -> (Work, Vec
 /// The landed worktrees under the roots that may go, and the ones that stay with the reason.
 fn plan_worktrees(roots: &[String], guard: &Guard, care: Care) -> (Work, Vec<Kept>) {
     let roots = resolve(roots, guard.home());
+    let home_device = size::device(guard.home());
+    plan_landed(worktrees::landed(&roots), guard, care, home_device)
+}
+
+/// Splits landed worktrees into what may go and what stays. What is on or holds another
+/// filesystem stays, as with paths.
+fn plan_landed(
+    landed: Vec<Worktree>,
+    guard: &Guard,
+    care: Care,
+    home_device: Option<u64>,
+) -> (Work, Vec<Kept>) {
     let mut kept: Vec<Kept> = Vec::new();
     let mut found: Vec<(Worktree, Size)> = Vec::new();
-    for worktree in worktrees::landed(&roots) {
+    for worktree in landed {
+        if let Some(other) = on_other_filesystem(&worktree.path, home_device) {
+            kept.push(other);
+            continue;
+        }
+
         let refusal = guard.refusal(&worktree.path, Kind::Worktree);
         let why = match (refusal, worktree.caution, care) {
             (Some(why), _, _) => why,
@@ -431,8 +448,11 @@ fn plan_worktrees(roots: &[String], guard: &Guard, care: Care) -> (Work, Vec<Kep
                 "it has an ignored key or secret, --force takes it"
             }
             _ => {
-                let size = size::measure(&worktree.path);
-                found.push((worktree, size));
+                let tally = Tally::of(&worktree.path);
+                match holds_mount(&worktree.path, &tally) {
+                    Some(mount) => kept.push(mount),
+                    None => found.push((worktree, tally.size())),
+                }
                 continue;
             }
         };
@@ -593,14 +613,6 @@ fn find_program(program: &str) -> Option<PathBuf> {
     env::split_paths(&path)
         .map(|folder| folder.join(program))
         .find(|candidate| candidate.is_file())
-}
-
-/// A leading `~/` is the home folder.
-fn expand(pattern: &str, home: &Path) -> PathBuf {
-    match pattern.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(pattern),
-    }
 }
 
 /// Expands the patterns. The guard decides later which matches may go.
@@ -919,6 +931,78 @@ mod tests {
         assert_eq!(
             fs::read_to_string(mount.join("fresh.txt")).unwrap(),
             "precious"
+        );
+    }
+
+    fn landed(path: PathBuf) -> Worktree {
+        Worktree {
+            repository: path.with_file_name("repo"),
+            path,
+            branch: "done".to_owned(),
+            landed: worktrees::Landed::Merged,
+            caution: None,
+        }
+    }
+
+    #[test]
+    fn a_worktree_on_another_filesystem_stays() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let path = home.join("code/feature");
+        write(&path.join("src/main.rs"), 0, SystemTime::now());
+        let device = size::device(&home);
+
+        let (work, kept) = plan_landed(
+            vec![landed(path.clone())],
+            &guard(&home),
+            Care::Careful,
+            device,
+        );
+        assert!(
+            matches!(work, Work::Worktrees(ref found) if found.len() == 1),
+            "{work:?}"
+        );
+        assert_eq!(kept, []);
+        let other = device.map(|device| device.wrapping_add(1));
+        let (work, kept) = plan_landed(
+            vec![landed(path.clone())],
+            &guard(&home),
+            Care::Careful,
+            other,
+        );
+        assert_eq!(work, Work::Nothing);
+        assert_eq!(
+            kept,
+            [Kept {
+                path,
+                why: "it is on another filesystem".to_owned(),
+            }]
+        );
+    }
+
+    /// CI mounts a tmpfs at `RECLAIM_TEST_MOUNT`, inside a folder that stands for a worktree.
+    #[test]
+    fn a_worktree_that_holds_a_mount_stays() {
+        let Some(mount) = env::var_os("RECLAIM_TEST_MOUNT").map(PathBuf::from) else {
+            return;
+        };
+        let holder = mount.parent().unwrap().to_path_buf();
+        // Two levels up, as a top-level folder of home never goes
+        let home = holder.parent().unwrap().parent().unwrap().to_path_buf();
+        let device = size::device(&home);
+        let (work, kept) = plan_landed(
+            vec![landed(holder.clone())],
+            &guard(&home),
+            Care::Careful,
+            device,
+        );
+        assert_eq!(work, Work::Nothing);
+        assert_eq!(
+            kept,
+            [Kept {
+                path: holder,
+                why: format!("it holds another filesystem at {}", mount.display()),
+            }]
         );
     }
 

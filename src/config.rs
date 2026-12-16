@@ -1,6 +1,8 @@
 //! Cleanup steps, read from the built-in list and from the user's file.
 
 use std::{
+    env,
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -239,6 +241,48 @@ pub(crate) fn user_file(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf 
         .join("steps.toml")
 }
 
+/// The base folders a path may start with, and the folder under home each one defaults to.
+const XDG: [(&str, &str); 3] = [
+    ("$XDG_CACHE_HOME", ".cache"),
+    ("$XDG_DATA_HOME", ".local/share"),
+    ("$XDG_STATE_HOME", ".local/state"),
+];
+
+/// A path or pattern as written in a steps file: a leading `~/` is the home folder, and a
+/// leading `$XDG_CACHE_HOME/`, `$XDG_DATA_HOME/` or `$XDG_STATE_HOME/` is that folder.
+pub(crate) fn expand(pattern: &str, home: &Path) -> PathBuf {
+    expand_with(pattern, home, |name| env::var_os(name))
+}
+
+/// [`expand`] with the variables from `var`. As the XDG spec says, a value that is not an
+/// absolute path is ignored, and the folder under home is used.
+fn expand_with(pattern: &str, home: &Path, var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    if let Some(rest) = pattern.strip_prefix("~/") {
+        return home.join(rest);
+    }
+
+    for (name, default) in XDG {
+        let Some(rest) = pattern.strip_prefix(name) else {
+            continue;
+        };
+        let rest = match rest.strip_prefix('/') {
+            Some(rest) => rest,
+            None if rest.is_empty() => rest,
+            None => continue,
+        };
+        let base = var(name.trim_start_matches('$'))
+            .map(PathBuf::from)
+            .filter(|base| base.is_absolute())
+            .unwrap_or_else(|| home.join(default));
+        return if rest.is_empty() {
+            base
+        } else {
+            base.join(rest)
+        };
+    }
+    PathBuf::from(pattern)
+}
+
 /// Loads the built-in steps, then the user's file on top when it exists.
 pub(crate) fn load(user_file: &Path) -> Result<Config> {
     let user = match fs::read_to_string(user_file) {
@@ -252,8 +296,8 @@ pub(crate) fn load(user_file: &Path) -> Result<Config> {
         .with_context(|| format!("in the built-in steps or {}", user_file.display()))
 }
 
-/// A user step replaces the built-in one of the same name, a new name goes last, and every
-/// name in `disable` is dropped. Protected folders add up.
+/// A user step replaces the built-in ones of the same name, one per system, a new name goes
+/// last, and every name in `disable` is dropped. Protected folders add up.
 fn merge(built_in: &str, user: Option<&str>) -> Result<Config> {
     let (mut config, _) = parse(built_in)?;
     let Some(user) = user else {
@@ -262,12 +306,16 @@ fn merge(built_in: &str, user: Option<&str>) -> Result<Config> {
 
     let (theirs, disable) = parse(user)?;
     for step in theirs.steps {
+        // Every step of that name comes after the first, so the first keeps its place
         match config
             .steps
-            .iter_mut()
-            .find(|known| known.name == step.name)
+            .iter()
+            .position(|known| known.name == step.name)
         {
-            Some(known) => *known = step,
+            Some(first) => {
+                config.steps.retain(|known| known.name != step.name);
+                config.steps.insert(first, step);
+            }
             None => config.steps.push(step),
         }
     }
@@ -308,14 +356,55 @@ mod tests {
     "#;
 
     #[test]
-    fn built_in_steps_are_valid_and_named_once() {
+    fn built_in_steps_are_valid_and_named_once_per_system() {
         let steps = merge(BUILT_IN, None).unwrap().steps;
         assert!(steps.len() > 5, "the built-in list lost its steps");
-        let mut names: Vec<&str> = steps.iter().map(|step| step.name.as_str()).collect();
-        names.sort_unstable();
-        let total = names.len();
-        names.dedup();
-        assert_eq!(names.len(), total, "a built-in step name is used twice");
+        for os in [Os::Macos, Os::Linux] {
+            let mut names: Vec<&str> = steps
+                .iter()
+                .filter(|step| step.runs_on(os))
+                .map(|step| step.name.as_str())
+                .collect();
+            names.sort_unstable();
+            let total = names.len();
+            names.dedup();
+            assert_eq!(
+                names.len(),
+                total,
+                "a step name is used twice on {}",
+                os.name()
+            );
+        }
+    }
+
+    #[test]
+    fn a_user_step_replaces_the_steps_of_every_system() {
+        let built_in = r#"
+            [[step]]
+            name = "cache"
+            os = "macos"
+            paths = ["~/Library/Caches/x"]
+
+            [[step]]
+            name = "other"
+            run = "true"
+
+            [[step]]
+            name = "cache"
+            os = "linux"
+            paths = ["~/.cache/x"]
+        "#;
+        let user = "[[step]]\nname = \"cache\"\nrun = \"x clean\"\n";
+        let steps = merge(built_in, Some(user)).unwrap().steps;
+        let names: Vec<&str> = steps.iter().map(|step| step.name.as_str()).collect();
+        assert_eq!(names, ["cache", "other"]);
+        assert_eq!(steps[0].action, Action::Run("x clean".to_owned()));
+        assert_eq!(steps[0].os, None);
+
+        let disabled = merge(built_in, Some("disable = [\"cache\"]"))
+            .unwrap()
+            .steps;
+        assert_eq!(disabled.len(), 1);
     }
 
     #[test]
@@ -433,10 +522,22 @@ mod tests {
         );
     }
 
+    /// The steps whose paths or processes exist only on Linux.
+    const LINUX_ONLY: [&str; 7] = [
+        "dev-caches",
+        "brave-cache",
+        "chrome-cache",
+        "chromium-cache",
+        "firefox-cache",
+        "thumbnails",
+        "flatpak",
+    ];
+
     #[test]
     fn every_built_in_step_under_library_or_xcode_is_kept_to_macos() {
         let steps = merge(BUILT_IN, None).unwrap().steps;
         let mut mac_only: Vec<&str> = Vec::new();
+        let mut linux_only: Vec<&str> = Vec::new();
         for step in &steps {
             let is_apple = match &step.action {
                 Action::Trash { patterns, .. } => patterns
@@ -450,9 +551,19 @@ mod tests {
             if is_apple {
                 assert_eq!(step.os, Some(Os::Macos), "{} must be macOS only", step.name);
                 mac_only.push(&step.name);
+            } else if step.os == Some(Os::Linux) {
+                assert!(
+                    LINUX_ONLY.contains(&step.name.as_str()),
+                    "{} is Linux only",
+                    step.name
+                );
+                linux_only.push(&step.name);
             } else {
                 assert_eq!(step.os, None, "{} applies everywhere", step.name);
             }
+        }
+        for name in &LINUX_ONLY {
+            assert!(linux_only.contains(name), "{name} is missing on Linux");
         }
         for name in [
             "library-caches",
@@ -479,6 +590,52 @@ mod tests {
             merge(unknown, None).is_err(),
             "an unknown system is an error"
         );
+    }
+
+    #[test]
+    fn a_path_follows_the_xdg_base_folders() {
+        let home = Path::new("/home/someone");
+        let unset = |_: &str| None;
+        let set = |name: &str| match name {
+            "XDG_CACHE_HOME" => Some(OsString::from("/fast/cache")),
+            "XDG_DATA_HOME" => Some(OsString::from("relative/data")),
+            "XDG_STATE_HOME" => Some(OsString::new()),
+            _ => None,
+        };
+        let cases = [
+            ("~/.cache/x", unset, "/home/someone/.cache/x"),
+            ("$XDG_CACHE_HOME/yarn", unset, "/home/someone/.cache/yarn"),
+            ("$XDG_CACHE_HOME", unset, "/home/someone/.cache"),
+            (
+                "$XDG_DATA_HOME/opencode",
+                unset,
+                "/home/someone/.local/share/opencode",
+            ),
+            ("$XDG_STATE_HOME/x", unset, "/home/someone/.local/state/x"),
+            ("/abs/path", unset, "/abs/path"),
+            ("$XDG_CACHE_HOMEX/y", unset, "$XDG_CACHE_HOMEX/y"),
+        ];
+        for (pattern, var, expected) in cases {
+            assert_eq!(
+                expand_with(pattern, home, var),
+                Path::new(expected),
+                "{pattern}"
+            );
+        }
+        let cases = [
+            ("$XDG_CACHE_HOME/yarn", "/fast/cache/yarn"),
+            ("$XDG_CACHE_HOME/*/x", "/fast/cache/*/x"),
+            ("$XDG_DATA_HOME/x", "/home/someone/.local/share/x"),
+            ("$XDG_STATE_HOME/x", "/home/someone/.local/state/x"),
+            ("~/.cache/x", "/home/someone/.cache/x"),
+        ];
+        for (pattern, expected) in cases {
+            assert_eq!(
+                expand_with(pattern, home, set),
+                Path::new(expected),
+                "{pattern}"
+            );
+        }
     }
 
     #[test]

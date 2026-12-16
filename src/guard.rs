@@ -1,9 +1,15 @@
 //! The one place that decides whether a path may go to the Trash.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-/// Folders under the home folder that hold what cannot be made again. Nothing inside them goes.
-pub(crate) const PERSONAL: [&str; 17] = [
+use crate::{bin, config::expand};
+
+/// Folders under the home folder that hold what cannot be made again. Nothing inside them goes,
+/// and no folder that holds one.
+pub(crate) const PERSONAL: [&str; 26] = [
     "Documents",
     "Desktop",
     "Downloads",
@@ -21,6 +27,15 @@ pub(crate) const PERSONAL: [&str; 17] = [
     "Library/Mobile Documents",
     "Library/CloudStorage",
     "Library/Application Support/MobileSync",
+    ".local/share/keyrings",
+    ".mozilla",
+    ".thunderbird",
+    ".var/app",
+    "Dropbox",
+    "Nextcloud",
+    "pCloudDrive",
+    "OneDrive",
+    "Insync",
 ];
 
 /// What kind of thing a path is, which decides the rules it must pass.
@@ -40,15 +55,46 @@ pub(crate) struct Guard {
     here: Option<PathBuf>,
     /// Folders the user protects. Nothing in them goes, and no folder that holds one.
     protected: Vec<PathBuf>,
+    /// The folders of [`PERSONAL`] and the XDG user dirs, as full paths.
+    personal: Vec<PathBuf>,
+    /// The XDG user dirs that are not in [`PERSONAL`], such as a translated `~/Documentos`.
+    user_dirs: Vec<PathBuf>,
+    /// The Trash, which only `--empty-trash` empties.
+    trash: Vec<PathBuf>,
 }
 
 impl Guard {
     pub(crate) fn new(home: PathBuf, here: Option<PathBuf>) -> Self {
+        let personal = PERSONAL.iter().map(|folder| home.join(folder)).collect();
+        let mut trash = vec![bin::folder(&home), home.join(".local/share/Trash")];
+        trash.dedup();
         Self {
-            home,
             here,
             protected: Vec::new(),
+            personal,
+            user_dirs: Vec::new(),
+            trash,
+            home,
         }
+    }
+
+    /// Adds the XDG user dirs from `user-dirs.dirs` in `config_home` or `~/.config`. Their names
+    /// are translated, as `~/Documentos`, so they are read, not listed.
+    pub(crate) fn with_user_dirs(mut self, config_home: Option<&Path>) -> Self {
+        let config_home = config_home
+            .filter(|folder| folder.is_absolute())
+            .map_or_else(|| self.home.join(".config"), Path::to_path_buf);
+        let Ok(text) = fs::read_to_string(config_home.join("user-dirs.dirs")) else {
+            return self;
+        };
+        for folder in user_dirs(&text, &self.home) {
+            let folder = folder.canonicalize().unwrap_or(folder);
+            if !self.personal.contains(&folder) {
+                self.personal.push(folder.clone());
+                self.user_dirs.push(folder);
+            }
+        }
+        self
     }
 
     /// Adds the user's protected folders, written as `~/Vault`, as a full path, or as a glob
@@ -57,10 +103,7 @@ impl Guard {
         for folder in folders {
             // A folder protects all that is in it, so a trailing /** says nothing more
             let folder = folder.strip_suffix("/**").unwrap_or(folder);
-            let folder = match folder.strip_prefix("~/") {
-                Some(rest) => self.home.join(rest),
-                None => PathBuf::from(folder),
-            };
+            let folder = expand(folder, &self.home);
             let is_glob = folder
                 .to_str()
                 .is_some_and(|text| text.contains(['*', '?', '[']));
@@ -83,6 +126,10 @@ impl Guard {
 
     pub(crate) fn protected(&self) -> &[PathBuf] {
         &self.protected
+    }
+
+    pub(crate) fn user_dirs(&self) -> &[PathBuf] {
+        &self.user_dirs
     }
 
     pub(crate) fn home(&self) -> &Path {
@@ -126,22 +173,70 @@ impl Guard {
         if is_protected {
             return Some("it is protected in your steps file");
         }
+        let is_trash = self.trash.iter().any(|folder| {
+            let inside_it = |path: &Path| path.starts_with(folder) || folder.starts_with(path);
+            inside_it(path) || real.as_deref().is_some_and(inside_it)
+        });
+        if is_trash {
+            return Some("it is the Trash, is in it or holds it, only --empty-trash empties it");
+        }
         if kind == Kind::Worktree {
             return None;
         }
 
-        let resolved_inside = resolved.strip_prefix(&self.home).unwrap_or(inside);
-        let is_personal = PERSONAL
-            .iter()
-            .any(|folder| inside.starts_with(folder) || resolved_inside.starts_with(folder));
-        if is_personal {
+        let paths = [Some(path), real.as_deref()];
+        let is_in = |folder: &PathBuf| paths.iter().flatten().any(|path| path.starts_with(folder));
+        if self.personal.iter().any(is_in) {
             return Some("it is in a folder of personal data");
+        }
+        let holds = |folder: &PathBuf| paths.iter().flatten().any(|path| folder.starts_with(path));
+        if self.personal.iter().any(holds) {
+            return Some("it holds a folder of personal data");
         }
         if path.join(".git").exists() {
             return Some("it is a git checkout");
         }
         None
     }
+}
+
+/**
+ * The folders of an XDG `user-dirs.dirs`, written as `XDG_DOCUMENTS_DIR="$HOME/Documentos"`. The
+ * spec allows only a path under `$HOME/` or an absolute one. A folder that is the home folder, as
+ * a desktop set to `$HOME/`, or outside it is left out
+ **/
+fn user_dirs(text: &str, home: &Path) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if line.starts_with('#') || !key.starts_with("XDG_") || !key.ends_with("_DIR") {
+            continue;
+        }
+
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(value);
+        let folder = match value.strip_prefix("$HOME") {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                home.join(rest.trim_start_matches('/'))
+            }
+            Some(_) => continue,
+            None => PathBuf::from(value),
+        };
+        let is_under_home = folder.starts_with(home)
+            && folder != home
+            && folder.components().count() > home.components().count()
+            && !folder.components().any(|part| part.as_os_str() == "..");
+        if is_under_home && !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
 }
 
 #[cfg(test)]
@@ -333,6 +428,124 @@ mod tests {
             guard
                 .refusal(&guard.home().join("Documents"), Kind::Worktree)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn keyrings_browser_profiles_app_data_and_sync_folders_stay() {
+        let (_disk, guard) = home();
+        let home = guard.home().to_path_buf();
+        for folder in [
+            ".local/share/keyrings/login.keyring",
+            ".mozilla/firefox/abc.default",
+            ".thunderbird/abc.default",
+            ".var/app/org.gimp.GIMP/cache",
+            "Dropbox/photos",
+            "Nextcloud/notes",
+            "pCloudDrive/x",
+            "OneDrive/x",
+            "Insync/x",
+        ] {
+            fs::create_dir_all(home.join(folder)).unwrap();
+            assert_eq!(
+                guard.refusal(&home.join(folder), Kind::Files),
+                Some("it is in a folder of personal data"),
+                "{folder}"
+            );
+        }
+        assert!(
+            guard
+                .refusal(&home.join(".local/share"), Kind::Files)
+                .is_some()
+        );
+        assert_eq!(
+            guard.refusal(&home.join(".local/share/opencode"), Kind::Files),
+            None
+        );
+    }
+
+    #[test]
+    fn the_trash_stays_and_so_does_a_folder_that_holds_it() {
+        let (_disk, guard) = home();
+        let home = guard.home().to_path_buf();
+        fs::create_dir_all(home.join(".local/share/Trash/files/old")).unwrap();
+        fs::create_dir_all(home.join(".Trash/item")).unwrap();
+        let why = Some("it is the Trash, is in it or holds it, only --empty-trash empties it");
+        for kind in [Kind::Files, Kind::Worktree] {
+            for folder in [".local/share/Trash", ".local/share/Trash/files/old"] {
+                assert_eq!(guard.refusal(&home.join(folder), kind), why, "{folder}");
+            }
+        }
+        assert_eq!(guard.refusal(&home.join(".local/share"), Kind::Files), why);
+        assert_eq!(
+            guard
+                .refusal(&home.join(".Trash/item"), Kind::Files)
+                .is_some(),
+            cfg!(target_os = "macos"),
+            "the Trash of macOS"
+        );
+    }
+
+    #[test]
+    fn user_dirs_are_read_with_their_translated_names() {
+        let home = Path::new("/home/someone");
+        let text = r#"
+# This file is written by xdg-user-dirs-update
+XDG_DESKTOP_DIR="$HOME/"
+XDG_DOCUMENTS_DIR="$HOME/Documentos"
+XDG_DOWNLOAD_DIR="$HOME/Transferências"
+XDG_MUSIC_DIR="/home/someone/Música"
+XDG_PICTURES_DIR="$HOME/../other"
+XDG_VIDEOS_DIR="/srv/videos"
+XDG_TEMPLATES_DIR="$HOMEX/x"
+# XDG_PUBLICSHARE_DIR="$HOME/Público"
+OTHER="$HOME/x"
+"#;
+        assert_eq!(
+            user_dirs(text, home),
+            [
+                home.join("Documentos"),
+                home.join("Transferências"),
+                home.join("Música")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_translated_user_dir_stays_and_is_listed() {
+        let (_disk, guard) = home();
+        let home = guard.home().to_path_buf();
+        fs::create_dir_all(home.join("Arquivos/Pessoal/Documentos/notas")).unwrap();
+        fs::create_dir_all(home.join("xdg")).unwrap();
+        let dirs = "XDG_DOCUMENTS_DIR=\"$HOME/Arquivos/Pessoal/Documentos\"\nXDG_DOWNLOAD_DIR=\"$HOME/Downloads\"\n";
+        fs::write(home.join("xdg/user-dirs.dirs"), dirs).unwrap();
+        let guard = guard.with_user_dirs(Some(&home.join("xdg")));
+        assert_eq!(
+            guard.user_dirs(),
+            [home.join("Arquivos/Pessoal/Documentos")]
+        );
+        assert_eq!(
+            guard.refusal(&home.join("Arquivos/Pessoal/Documentos/notas"), Kind::Files),
+            Some("it is in a folder of personal data")
+        );
+        assert_eq!(
+            guard.refusal(&home.join("Arquivos/Pessoal/Documentos"), Kind::Files),
+            Some("it is in a folder of personal data")
+        );
+        assert_eq!(
+            guard.refusal(&home.join("Arquivos/Pessoal"), Kind::Files),
+            Some("it holds a folder of personal data")
+        );
+        assert_eq!(
+            guard.refusal(&home.join("Arquivos/other"), Kind::Files),
+            None
+        );
+
+        let unread = Guard::new(home, None).with_user_dirs(Some(Path::new("relative")));
+        assert_eq!(
+            unread.user_dirs(),
+            [] as [PathBuf; 0],
+            "~/.config has no file"
         );
     }
 
