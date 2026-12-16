@@ -399,9 +399,14 @@ impl Session {
 
         if let Some(left) = trashed.left {
             out.say(&format!(
-                "  {} {} files are still in {}",
+                "  {} {} {} still in {}",
                 self.paint.red("left:"),
                 left.files,
+                if left.files == 1 {
+                    "file is"
+                } else {
+                    "files are"
+                },
                 ui::short(&left.bundle, self.guard.home())
             ));
             outcome.left(left);
