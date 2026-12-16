@@ -7,8 +7,8 @@ use std::path::Path;
 
 use self::outcome::{Outcome, Status};
 use crate::{
-    plan::{Kept, Plan, Work},
-    size::Human,
+    plan::{self, Going, Kept, Plan, Work},
+    size::{Human, Size},
     ui::{self, Paint},
 };
 
@@ -22,17 +22,27 @@ pub(crate) struct Report<'a> {
     pub(crate) taken: &'a [Plan],
     /// What each plan that ran did, in the order of `taken`.
     pub(crate) outcomes: &'a [Outcome],
-    /// The plans with work that the user did not tick.
-    pub(crate) unticked: &'a [&'a Plan],
+    /// The plans with work that the user did not tick, less what a ticked plan moved.
+    pub(crate) unticked: &'a [Plan],
     /// The plans with nothing to do or skipped.
     pub(crate) idle: &'a [&'a Plan],
     /// The steps that did not apply at all.
     pub(crate) quiet: &'a [String],
     /// The size of the Trash after the run, `None` when it cannot be read.
     pub(crate) trash: Option<u64>,
-    pub(crate) emptied: bool,
+    pub(crate) emptying: Emptying,
     /// The free space before and after the run.
     pub(crate) free: (Option<u64>, Option<u64>),
+}
+
+/// What became of the Trash at the end of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Emptying {
+    /// No `--empty-trash`.
+    NotAsked,
+    /// `--empty-trash` was given, and the user said no or Finder failed.
+    NotDone,
+    Done,
 }
 
 /// One line of a section: a name, a figure, and what follows them.
@@ -42,12 +52,101 @@ struct Line {
     detail: String,
 }
 
+/// The moves of each outcome as [`plan::taken_out`] reads them. A target that went in part
+/// adds no size, as [`Outcome::moved_size`] does not count it
+fn moves<'a>(outcomes: &'a [Outcome], taken: &'a [Plan]) -> Vec<Going<'a>> {
+    let mut found: Vec<Going<'a>> = Vec::new();
+    for (index, outcome) in outcomes.iter().enumerate() {
+        let targets = taken
+            .iter()
+            .find(|plan| plan.step.name == outcome.name())
+            .and_then(|plan| match &plan.work {
+                Work::Trash(targets) => Some(targets.as_slice()),
+                Work::Command(_) | Work::Worktrees(_) | Work::Nothing | Work::Skipped(_) => None,
+            })
+            .unwrap_or_default();
+        for moved in outcome.moves() {
+            let going = targets
+                .iter()
+                .find(|target| target.path == moved.path)
+                .map_or_else(|| vec![&*moved.path], plan::going);
+            let size = if moved.items == moved.total {
+                moved.size
+            } else {
+                Size::default()
+            };
+            found.push((index, &*moved.path, going, size));
+        }
+    }
+    found
+}
+
+/// Takes out of each move what another step moved inside it before, so nested steps count
+/// once. A held path that stayed, as a build started in it, counts under the step that took it
+pub(crate) fn count_once(outcomes: &mut [Outcome], taken: &[Plan]) {
+    let entries = moves(outcomes, taken);
+    let owners: Vec<usize> = entries.iter().map(|(owner, ..)| *owner).collect();
+    let taken_out = plan::taken_out(&entries);
+    let mut index = 0;
+    let mut last = None;
+    for (owner, by) in owners.into_iter().zip(taken_out) {
+        if last != Some(owner) {
+            index = 0;
+            last = Some(owner);
+        }
+        if let Some(outcome) = outcomes.get_mut(owner) {
+            outcome.shrink(index, by);
+        }
+        index += 1;
+    }
+}
+
+/// The unticked plans less every target and kept item under a path that a ticked plan moved.
+/// A plan with nothing left to move is dropped
+pub(crate) fn still_unticked(
+    unticked: &[&Plan],
+    outcomes: &[Outcome],
+    taken: &[Plan],
+) -> Vec<Plan> {
+    let entries = moves(outcomes, taken);
+    let gone: Vec<&Path> = entries
+        .iter()
+        .flat_map(|(_, _, going, _)| going.iter().copied())
+        .collect();
+    let is_gone = |path: &Path| gone.iter().any(|moved| path.starts_with(moved));
+    let mut left: Vec<Plan> = Vec::new();
+    for plan in unticked {
+        let mut plan = (*plan).clone();
+        match &mut plan.work {
+            Work::Trash(targets) => targets.retain(|target| !is_gone(&target.path)),
+            Work::Worktrees(worktrees) => {
+                worktrees.retain(|(worktree, _)| !is_gone(&worktree.path));
+            }
+            Work::Command(_) | Work::Nothing | Work::Skipped(_) => {}
+        }
+        plan.kept.retain(|kept| !is_gone(&kept.path));
+        let empty = match &plan.work {
+            Work::Trash(targets) => targets.is_empty(),
+            Work::Worktrees(worktrees) => worktrees.is_empty(),
+            Work::Command(_) | Work::Nothing | Work::Skipped(_) => false,
+        };
+        if !empty {
+            left.push(plan);
+        }
+    }
+    left
+}
+
 /// The lines of the report.
 pub(crate) fn render(report: &Report<'_>, home: &Path, paint: Paint) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     lines.push(paint.title("Cleaned"));
     lines.extend(cleaned(report.outcomes, paint));
-    lines.push(paint.title("In the Trash"));
+    lines.push(paint.title(if report.emptying == Emptying::Done {
+        "Emptied from the Trash"
+    } else {
+        "In the Trash"
+    }));
     lines.extend(in_the_trash(report, home, paint));
     lines.push(paint.title("Not cleaned"));
     lines.extend(not_cleaned(report, home, paint));
@@ -72,7 +171,9 @@ fn cleaned(outcomes: &[Outcome], paint: Paint) -> Vec<String> {
         if !outcome.moves().is_empty() {
             let size = outcome.moved_size();
             freed += size.frees;
-            let detail = if size.is_mostly_shared() {
+            let detail = if outcome.is_partial() {
+                "partly, see Not cleaned".to_owned()
+            } else if size.is_mostly_shared() {
                 format!(
                     "of {}, clones elsewhere keep the rest",
                     Human(size.allocated)
@@ -147,10 +248,12 @@ fn in_the_trash(report: &Report<'_>, home: &Path, paint: Paint) -> Vec<String> {
         ),
         None => "~/.Trash could not be read.".to_owned(),
     };
-    let comes_back = if report.emptied {
-        "It was emptied, so the space is back."
-    } else {
-        "The space comes back only when it is emptied, or pass --empty-trash."
+    let comes_back = match report.emptying {
+        Emptying::Done => "It was emptied, so the space is back.",
+        Emptying::NotDone => "The space comes back only when it is emptied.",
+        Emptying::NotAsked => {
+            "The space comes back only when it is emptied, or pass --empty-trash."
+        }
     };
     lines.push(format!("  {holds} {comes_back}"));
     for outcome in report.outcomes {
@@ -182,7 +285,7 @@ fn not_cleaned(report: &Report<'_>, home: &Path, paint: Paint) -> Vec<String> {
         })
         .collect();
     lines.extend(table(&rows, paint));
-    for plan in report.idle {
+    for plan in report.unticked.iter().chain(report.idle.iter().copied()) {
         lines.extend(kept(&plan.step.name, &plan.kept, home, paint));
     }
     for outcome in report.outcomes {
@@ -389,7 +492,7 @@ mod tests {
             idle: &[],
             quiet: &[],
             trash: Some(5 * GIGABYTE),
-            emptied: false,
+            emptying: Emptying::NotAsked,
             free: (Some(100 * GIGABYTE), Some(103 * GIGABYTE)),
         }
     }
@@ -446,7 +549,10 @@ mod tests {
                 secret: None,
                 parts: Vec::new(),
             }]),
-            Vec::new(),
+            vec![kept_item(
+                "/Users/someone/.claude/projects/b",
+                "an app has it open",
+            )],
         );
         let nothing = plan("bun", Work::Nothing, Vec::new());
         let brave = plan(
@@ -454,7 +560,7 @@ mod tests {
             Work::Skipped("Brave is open".to_owned()),
             Vec::new(),
         );
-        let unticked = [&sessions];
+        let unticked = [sessions];
         let idle = [&nothing, &brave];
         let quiet = ["pnpm".to_owned()];
         let report = Report {
@@ -479,6 +585,7 @@ mod tests {
                  or pass --empty-trash.",
                 "Not cleaned",
                 "  claude-sessions  not ticked  2.0G",
+                "  kept claude-sessions ~/.claude/projects/b: an app has it open",
                 "  kept rust-target ~/code/y/target: a build is running in it",
                 "  kept npm ~/.npm/.env: holds a key or secret",
                 "  failed uv: uv cache prune (exit status: 2)",
@@ -527,13 +634,14 @@ mod tests {
         let taken = [plan("claude-sessions", Work::Trash(Vec::new()), Vec::new())];
         let outcomes = [sessions];
         let report = Report {
-            emptied: true,
+            emptying: Emptying::Done,
             trash: Some(0),
             ..report(&taken, &outcomes)
         };
         let lines = render_plain(&report);
         for expected in [
-            "  claude-sessions  1.0G",
+            "Emptied from the Trash",
+            "  claude-sessions  1.0G  partly, see Not cleaned",
             "  claude-sessions  121 items  1.0G",
             "  The Trash holds 0B now. It was emptied, so the space is back.",
             "  left: 180 files of claude-sessions are still in \
@@ -594,5 +702,183 @@ mod tests {
     fn a_change_of_free_space_can_be_negative() {
         assert_eq!(about(i128::from(MEGABYTE)), "about 1.0M");
         assert_eq!(about(-i128::from(MEGABYTE)), "about -1.0M");
+    }
+
+    #[test]
+    fn a_declined_empty_trash_does_not_suggest_the_flag() {
+        let report = Report {
+            emptying: Emptying::NotDone,
+            ..report(&[], &[])
+        };
+        let lines = render_plain(&report);
+        assert!(lines.contains(&"In the Trash".to_owned()), "{lines:#?}");
+        assert!(
+            lines.contains(
+                &"  The Trash holds 5.0G now. The space comes back only when it is emptied."
+                    .to_owned()
+            ),
+            "{lines:#?}"
+        );
+    }
+
+    fn target(path: &str, bytes: u64) -> Target {
+        Target {
+            path: PathBuf::from(path),
+            size: flat(bytes),
+            secret: None,
+            parts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_step_whose_files_a_ticked_step_moved_is_not_listed_as_not_ticked() {
+        let jobs = plan(
+            "claude-jobs",
+            Work::Trash(vec![target("/Users/someone/.claude/jobs/a", 3 * GIGABYTE)]),
+            Vec::new(),
+        );
+        let tmp = plan(
+            "claude-job-tmp",
+            Work::Trash(vec![
+                target("/Users/someone/.claude/jobs/a/tmp", GIGABYTE),
+                target("/Users/someone/.claude/jobs/c/tmp", GIGABYTE),
+            ]),
+            vec![kept_item(
+                "/Users/someone/.claude/jobs/a/tmp/.env",
+                "holds a key",
+            )],
+        );
+        let target_plan = plan(
+            "rust-target",
+            Work::Trash(vec![target(
+                "/Users/someone/.claude/jobs/a/target",
+                GIGABYTE,
+            )]),
+            Vec::new(),
+        );
+        let mut outcome = Outcome::new("claude-jobs");
+        outcome.moved(moved(
+            "/Users/someone/.claude/jobs/a",
+            flat(3 * GIGABYTE),
+            1,
+        ));
+        let taken = [jobs];
+        let outcomes = [outcome];
+
+        let left = still_unticked(&[&tmp, &target_plan], &outcomes, &taken);
+        assert_eq!(
+            left.len(),
+            1,
+            "rust-target went with claude-jobs: {left:#?}"
+        );
+        assert_eq!(left[0].step.name, "claude-job-tmp");
+        assert_eq!(left[0].size().map(|size| size.allocated), Some(GIGABYTE));
+        assert!(left[0].kept.is_empty(), "the kept key went with the job");
+
+        let report = Report {
+            unticked: &left,
+            ..report(&taken, &outcomes)
+        };
+        let lines = render_plain(&report);
+        assert!(
+            lines.contains(&"  claude-job-tmp  not ticked  1.0G".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("rust-target")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn an_inner_step_that_moved_first_is_taken_out_of_the_outer_one() {
+        let taken = [
+            plan(
+                "claude-job-tmp",
+                Work::Trash(vec![target("/h/.claude/jobs/a/tmp", GIGABYTE)]),
+                Vec::new(),
+            ),
+            plan(
+                "claude-jobs",
+                Work::Trash(vec![
+                    target("/h/.claude/jobs/a", 3 * GIGABYTE),
+                    target("/h/.claude/jobs/b", 2 * GIGABYTE),
+                ]),
+                Vec::new(),
+            ),
+        ];
+        let mut tmp = Outcome::new("claude-job-tmp");
+        tmp.moved(moved("/h/.claude/jobs/a/tmp", flat(GIGABYTE), 1));
+        let mut jobs = Outcome::new("claude-jobs");
+        jobs.moved(moved("/h/.claude/jobs/a", flat(3 * GIGABYTE), 1));
+        jobs.moved(moved("/h/.claude/jobs/b", flat(2 * GIGABYTE), 1));
+        let mut outcomes = [tmp, jobs];
+        count_once(&mut outcomes, &taken);
+        let sizes: Vec<u64> = outcomes
+            .iter()
+            .map(|outcome| outcome.moved_size().allocated)
+            .collect();
+        assert_eq!(sizes, [GIGABYTE, 4 * GIGABYTE], "5.0G in all, not 6.0G");
+    }
+
+    #[test]
+    fn an_inner_path_kept_at_run_time_counts_under_the_outer_step() {
+        let taken = [
+            plan(
+                "rust-target",
+                Work::Trash(vec![target("/h/w/b/target", GIGABYTE)]),
+                Vec::new(),
+            ),
+            plan(
+                "old-code",
+                Work::Trash(vec![target("/h/w/b", 3 * GIGABYTE)]),
+                Vec::new(),
+            ),
+        ];
+        let mut cargo = Outcome::new("rust-target");
+        cargo.kept(kept_item("/h/w/b/target", "a build is running in it"));
+        let mut code = Outcome::new("old-code");
+        code.moved(moved("/h/w/b", flat(3 * GIGABYTE), 1));
+        let mut outcomes = [cargo, code];
+        count_once(&mut outcomes, &taken);
+        assert_eq!(outcomes[1].moved_size().allocated, 3 * GIGABYTE);
+    }
+
+    #[test]
+    fn of_two_steps_with_the_same_path_the_one_that_runs_first_records_it() {
+        let path = "/h/.cache/x";
+        let taken = [
+            plan(
+                "cache",
+                Work::Trash(vec![target(path, GIGABYTE)]),
+                Vec::new(),
+            ),
+            plan(
+                "same",
+                Work::Trash(vec![target(path, GIGABYTE)]),
+                Vec::new(),
+            ),
+        ];
+        let paths: Vec<Vec<&Path>> = taken.iter().map(Plan::paths).collect();
+        assert_eq!(plan::nested(&paths), [vec![0, 1]], "cache runs first");
+
+        let mut counted = taken.to_vec();
+        plan::without_nested(&mut counted);
+        let before: Vec<Option<u64>> = counted
+            .iter()
+            .map(|plan| plan.size().map(|size| size.allocated))
+            .collect();
+        assert_eq!(before, [Some(GIGABYTE), Some(0)], "the taking line agrees");
+
+        // What the run gives: the first moves the path, the second finds it gone
+        let mut cache = Outcome::new("cache");
+        cache.moved(moved(path, flat(GIGABYTE), 1));
+        let mut same = Outcome::new("same");
+        same.kept(kept_item(path, "it is gone"));
+        let mut outcomes = [cache, same];
+        count_once(&mut outcomes, &taken);
+        let lines = render_plain(&report(&taken, &outcomes));
+        assert!(lines.contains(&"  cache  1.0G".to_owned()), "{lines:#?}");
+        assert!(lines.contains(&"  total  1.0G".to_owned()), "{lines:#?}");
     }
 }

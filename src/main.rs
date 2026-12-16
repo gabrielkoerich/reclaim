@@ -34,7 +34,7 @@ use crate::{
     pick::Row,
     plan::{Care, Kept, Plan, Target, Work},
     report::{
-        Report,
+        Emptying, Report,
         outcome::{Moved, Outcome, Ran, Status},
     },
     size::{Human, Size, Tally},
@@ -747,7 +747,6 @@ impl Session {
         taken.sort_by_key(|taken| plans.iter().position(|plan| ptr::eq(plan, *taken)));
         if taken.is_empty() {
             ui::say("  nothing to clean");
-            return Some(taken);
         }
         Some(taken)
     }
@@ -807,8 +806,13 @@ fn moved_targets(targets: &[&Target], moved: &HashSet<&Path>) -> Vec<Moved> {
 /// Runs a command with its output held back for the block of its step, and reads the free space
 /// of the volume that holds `home` around it.
 fn run_command(command: &str, home: &Path, out: &mut Block, paint: Paint) -> Ran {
+    run_in("sh", command, home, out, paint)
+}
+
+/// [`run_command`] with the shell to run it in, so a test can name one that cannot start.
+fn run_in(shell: &str, command: &str, home: &Path, out: &mut Block, paint: Paint) -> Ran {
     let before = volume::free_bytes(home);
-    let output = Command::new("sh")
+    let output = Command::new(shell)
         .args(["-c", command])
         .stdin(Stdio::null())
         .output();
@@ -833,10 +837,15 @@ fn run_command(command: &str, home: &Path, out: &mut Block, paint: Paint) -> Ran
             out.say(&format!("  {} {command} ({why})", paint.red("failed:")));
         }
     }
+    // A command that never started changed nothing, so it has no change to show
+    let free = match status {
+        Status::NotStarted(_) => None,
+        Status::Succeeded | Status::Failed(_) => before.zip(volume::free_bytes(home)),
+    };
     Ran {
         command: command.to_owned(),
         status,
-        free: before.zip(volume::free_bytes(home)),
+        free,
     }
 }
 
@@ -1106,21 +1115,26 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
         .filter(|plan| plan.has_work() && !taken.iter().any(|taken| ptr::eq(*taken, *plan)))
         .collect();
     let idle: Vec<&Plan> = plans.iter().filter(|plan| !plan.has_work()).collect();
-    let mut taken: Vec<Plan> = taken.into_iter().cloned().collect();
-    plan::without_nested(&mut taken);
+    let taken: Vec<Plan> = taken.into_iter().cloned().collect();
     if !taken.is_empty() {
-        ui::say(&session.taking(&taken));
+        let mut counted = taken.clone();
+        plan::without_nested(&mut counted);
+        ui::say(&session.taking(&counted));
     }
-    let outcomes = session.run(&taken);
+    let mut outcomes = session.run(&taken);
+    report::count_once(&mut outcomes, &taken);
+    let unticked = report::still_unticked(&unticked, &outcomes, &taken);
 
     // Always a question: the Trash also holds what the user put there
-    let mut emptied = false;
+    let mut emptying = Emptying::NotAsked;
     if request.trash == Trash::Empty {
         let items = fs::read_dir(home.join(".Trash")).map_or(0, Iterator::count);
         let what = format!("empty the Trash for good, all {items} items in it");
-        if ui::confirm(&what, &session.tty, paint) {
-            emptied = empty_trash(paint);
-        }
+        emptying = if ui::confirm(&what, &session.tty, paint) && empty_trash(paint) {
+            Emptying::Done
+        } else {
+            Emptying::NotDone
+        };
     }
 
     let report = Report {
@@ -1130,7 +1144,7 @@ fn clean(request: &Clean, steps: Vec<Step>, session: &Session) -> Result<()> {
         idle: &idle,
         quiet: &quiet,
         trash: trash_size(home),
-        emptied,
+        emptying,
         free: (before, volume::free_bytes(home)),
     };
     ui::say("");
@@ -1424,6 +1438,30 @@ mod tests {
             session.taking(&taken),
             "taking 3.0M from 2 steps and 1 command"
         );
+    }
+
+    #[test]
+    fn a_command_that_cannot_start_shows_no_change_of_free_space() {
+        let home = env::temp_dir();
+        let paint = Paint(Color::Off);
+        let mut out = Block::default();
+        let ran = run_in("/nonexistent/sh", "true", &home, &mut out, paint);
+        assert!(matches!(ran.status, Status::NotStarted(_)), "{ran:?}");
+        assert_eq!(ran.free, None, "it never ran");
+        assert!(
+            out.lines().iter().any(|line| line.contains("failed: true")),
+            "the failure is printed"
+        );
+
+        let mut out = Block::default();
+        let ran = run_in("sh", "exit 3", &home, &mut out, paint);
+        assert_eq!(ran.status, Status::Failed("exit status: 3".to_owned()));
+        assert!(
+            ran.free.is_some(),
+            "a command that ran has a change: {ran:?}"
+        );
+        let ran = run_command("true", &home, &mut Block::default(), paint);
+        assert_eq!(ran.status, Status::Succeeded);
     }
 
     #[test]

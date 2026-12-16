@@ -83,6 +83,18 @@ impl Outcome {
         self.left = Some(left);
     }
 
+    /// Takes `by` out of the size of the move at `index`, for files another step counts.
+    pub(crate) fn shrink(&mut self, index: usize, by: Size) {
+        if let Some(moved) = self.moved.get_mut(index) {
+            moved.size = moved.size.saturating_sub(by);
+        }
+    }
+
+    /// Whether a target went only in part.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.moved.iter().any(|moved| moved.items < moved.total)
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.name
     }

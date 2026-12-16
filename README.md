@@ -67,7 +67,7 @@ Not cleaned
 free space: 100.0G before, 103.0G now
 ```
 
-A step that moves files shows what it frees. A command step shows the change of free space while it ran, as "about", since other processes write to the disk too. The Trash size counts what `du` counts, and is unknown when macOS refuses to list `~/.Trash` without Full Disk Access. A `-n` dry run prints the plan, not the report.
+A step that moves files shows what it frees. A command step shows the change of free space while it ran, as "about", since other processes write to the disk too. The Trash size counts what `du` counts, and is unknown when macOS refuses to list `~/.Trash` without Full Disk Access. After `--empty-trash` empties it, the middle section is headed "Emptied from the Trash". A step that you did not tick, but whose files a ticked step moved, is not listed under Not cleaned. A `-n` dry run prints the plan, not the report.
 
 The built-in steps cover:
 
