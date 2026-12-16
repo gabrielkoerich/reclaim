@@ -8,17 +8,19 @@ Frees disk space on a developer Mac or Linux machine and shows how much each ste
 
 ## Install
 
+With Homebrew on macOS or Linux, which installs a prebuilt binary and needs no Rust:
+
 ```sh
 brew install gabrielkoerich/tap/reclaim
 ```
 
-Or with cargo. The crate is `reclaim-cli` and the command is `reclaim`:
+With cargo. The crate is `reclaim-cli` and the command is `reclaim`:
 
 ```sh
-cargo install reclaim-cli
+cargo install reclaim-cli --locked
 ```
 
-On macOS, Homebrew installs a prebuilt binary for Apple silicon or Intel, so it needs no Rust. On Linux, install it with cargo.
+Or download an archive from the [releases page](https://github.com/gabrielkoerich/reclaim/releases/latest): `reclaim-<target>.tar.gz` for Apple silicon and Intel Macs, and static musl builds for x86_64 and aarch64 Linux.
 
 ## Clean
 
