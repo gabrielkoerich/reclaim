@@ -284,6 +284,9 @@ pub(crate) fn pick(
             Ok(answer) => return answer,
             Err(error) => ui::note(&format!("the checklist failed: {error}")),
         }
+    } else {
+        // A pipe opened again through /dev/stdin is also a writer, held it keeps EOF away
+        drop(terminal);
     }
     // A terminal echoes the answer, a file does not
     let picked = answers.read(|reader, terminal| typed(rows, footer, reader, !terminal, paint));
@@ -468,6 +471,8 @@ impl Drop for Raw {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    #[cfg(target_os = "linux")]
+    use std::{sync::mpsc, thread, time::Duration};
 
     use super::*;
     use crate::ui::Color;
@@ -479,6 +484,31 @@ mod tests {
                 below: vec![format!("    kept {index}")],
             })
             .collect()
+    }
+
+    /// The answers come from a pipe opened again by its path, as with `RECLAIM_TTY=/dev/stdin`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wrong_typed_answer_then_the_end_of_the_pipe_takes_nothing() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(b"9\n").unwrap();
+        drop(writer);
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let answers = Answers::new(PathBuf::from(format!(
+                "/proc/self/fd/{}",
+                reader.as_raw_fd()
+            )));
+            let picked = pick(&rows(2), &[], &answers, Paint(Color::Off));
+            sender.send(picked).unwrap();
+            drop(reader);
+        });
+        let picked = receiver.recv_timeout(Duration::from_secs(20));
+        assert_eq!(
+            picked,
+            Ok(Some(Vec::new())),
+            "a wrong answer then EOF must end"
+        );
     }
 
     #[test]

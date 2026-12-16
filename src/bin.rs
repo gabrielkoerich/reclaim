@@ -252,13 +252,27 @@ pub(crate) fn items(home: &Path) -> usize {
     fs::read_dir(items_folder(home)).map_or(0, Iterator::count)
 }
 
-/// What the items in the Trash take, as `du` counts them. `None` when it cannot be listed, as
-/// macOS refuses without Full Disk Access. A Trash that was never made holds nothing.
-pub(crate) fn size(home: &Path) -> Option<u64> {
+/// Why the size of the Trash is unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unknown {
+    /// It could not be listed, as macOS refuses without Full Disk Access. Says which folder.
+    Unread(String),
+    /// reclaim refuses the Trash, so it neither moves to it nor empties it. Says why.
+    #[cfg_attr(
+        all(target_os = "macos", not(test)),
+        expect(dead_code, reason = "only the freedesktop Trash is checked")
+    )]
+    Refused(String),
+}
+
+/// What the items in the Trash take, as `du` counts them, or why that is unknown. A Trash that
+/// was never made holds nothing.
+pub(crate) fn size(home: &Path) -> Result<u64, Unknown> {
     #[cfg(not(target_os = "macos"))]
-    let folder = checked(home).ok()?;
+    let folder = checked(home).map_err(Unknown::Refused)?;
     #[cfg(target_os = "macos")]
     let folder = folder(home);
+    let unread = format!("{} could not be read", ui::short(&folder, home));
     let parts = if cfg!(target_os = "macos") {
         vec![folder]
     } else {
@@ -273,10 +287,10 @@ pub(crate) fn size(home: &Path) -> Option<u64> {
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return None,
+            Err(_) => return Err(Unknown::Unread(unread)),
         }
     }
-    Some(tally.size().allocated)
+    Ok(tally.size().allocated)
 }
 
 /// Whether no desktop runs, so no file manager ever empties the Trash.

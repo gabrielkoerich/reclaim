@@ -914,6 +914,15 @@ fn list(steps: &[Step], guard: &Guard, paint: Paint) {
     for folder in guard::PERSONAL {
         ui::say(&format!("~/{folder}"));
     }
+    for folder in guard.user_dirs() {
+        let read = paint.dim("  from user-dirs.dirs");
+        ui::say(&format!("{}{read}", ui::short(folder, guard.home())));
+    }
+    let trash = ui::short(&bin::folder(guard.home()), guard.home());
+    ui::say(&format!(
+        "{trash}{}",
+        paint.dim("  only --empty-trash empties it")
+    ));
     ui::say(&paint.dim("and the home folder, each top-level folder of it, and every git checkout"));
 }
 
@@ -1251,7 +1260,9 @@ fn run() -> Result<()> {
     let here = env::current_dir()
         .ok()
         .and_then(|here| here.canonicalize().ok());
-    let guard = Guard::new(home, here).protecting(&config.protect);
+    let guard = Guard::new(home, here)
+        .with_user_dirs(xdg.as_deref())
+        .protecting(&config.protect);
     let here: Vec<Step> = config
         .steps
         .iter()

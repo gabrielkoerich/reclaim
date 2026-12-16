@@ -66,6 +66,10 @@ if grep -qE 'xcode-derived-data|library-caches|mac-thing' "$out/list"; then
     fail "--list shows a macOS step"
 fi
 
+echo "== a relative XDG_CONFIG_HOME still reads ~/.config"
+XDG_CONFIG_HOME=relative "$bin" --list >"$out/relative-config"
+has relative-config go-mod
+
 echo "== naming a macOS step is an error"
 if "$bin" -n xcode 2>"$out/xcode"; then
     fail "xcode ran on Linux"
@@ -102,6 +106,52 @@ ls "$trash/files" | grep -q '^reclaim claude-sessions ' || fail "the 60 sessions
 [ ! -e "$HOME/.claude/projects/app/old-1.jsonl" ] || fail "an old session stayed"
 [ "$(wc -l <"$HOME/.local/state/reclaim/trashed.log")" -eq 64 ] || fail "the log does not list 64 paths"
 
+echo "== the Linux steps follow XDG_CACHE_HOME"
+xc="$HOME/.xc"
+fake "$xc/thumbnails/normal/a.png" 65536
+fake "$HOME/.cache/thumbnails/normal/b.png" 65536
+fake "$xc/ms-playwright/chromium-1/chrome" 1048576
+fake "$xc/yarn/v6/pkg/index.js" 4096
+fake "$xc/mozilla/firefox/abc.default/cache2/entries/1" 65536
+fake "$HOME/.mozilla/firefox/abc.default/places.sqlite" 4096
+XDG_CACHE_HOME="$xc" "$bin" --list >"$out/linux-list"
+for name in dev-caches firefox-cache chrome-cache thumbnails; do
+    has linux-list "$name"
+done
+XDG_CACHE_HOME="$xc" "$bin" --yes thumbnails >"$out/thumbnails" 2>&1
+[ -e "$trash/files/thumbnails" ] || fail "thumbnails under XDG_CACHE_HOME did not go"
+[ -e "$HOME/.cache/thumbnails/normal/b.png" ] || fail "~/.cache/thumbnails went with XDG_CACHE_HOME set"
+XDG_CACHE_HOME=relative "$bin" -n thumbnails >"$out/relative-xdg" 2>&1
+has relative-xdg ".cache/thumbnails"
+
+echo "== a wrong answer, then the end of the pipe, takes nothing"
+printf 'nine\n' | XDG_CACHE_HOME="$xc" RECLAIM_TTY=/dev/stdin timeout 30 "$bin" dev-caches >"$out/wrong" 2>&1 ||
+    fail "a wrong answer then EOF did not end, status $?"
+has wrong "not a number"
+[ -e "$xc/ms-playwright" ] || fail "a wrong answer took dev-caches"
+
+echo "== the browser and tool caches go, the profiles stay"
+printf 'all\n' | XDG_CACHE_HOME="$xc" RECLAIM_TTY=/dev/stdin "$bin" dev-caches firefox-cache >"$out/browsers" 2>&1
+cat "$out/browsers"
+[ -e "$trash/files/ms-playwright" ] || fail "ms-playwright did not go"
+[ -e "$trash/files/yarn" ] || fail "yarn did not go"
+[ -e "$trash/files/firefox" ] || fail "the Firefox cache did not go"
+[ -f "$HOME/.mozilla/firefox/abc.default/places.sqlite" ] || fail "the Firefox profile went"
+
+echo "== a translated user dir and the Trash stay"
+mkdir -p "$HOME/Documentos/rascunho" "$HOME/.config"
+echo 'XDG_DOCUMENTS_DIR="$HOME/Documentos"' >"$HOME/.config/user-dirs.dirs"
+"$bin" --list >"$out/user-dirs"
+has user-dirs "~/Documentos  from user-dirs.dirs"
+has user-dirs "~/.local/share/Trash  only --empty-trash empties it"
+"$bin" why "$HOME/Documentos/rascunho" >"$out/why-docs"
+has why-docs "stays: it is in a folder of personal data"
+"$bin" why "$trash/files" >"$out/why-trash"
+has why-trash "stays: it is the Trash, is in it or holds it"
+mkdir -p "$HOME/.local/share/keyrings"
+"$bin" why "$HOME/.local/share/keyrings" >"$out/why-keyrings"
+has why-keyrings "stays: it is in a folder of personal data"
+
 echo "== du lists the home folder"
 "$bin" du "$HOME" >"$out/du"
 has du ".local/"
@@ -110,7 +160,7 @@ has du "free space:"
 echo "== --empty-trash empties it after a yes"
 printf 'y\n' | RECLAIM_TTY=/dev/stdin "$bin" --empty-trash puppeteer >"$out/empty" 2>&1
 cat "$out/empty"
-has empty "empty the Trash for good, all 5 items in it"
+has empty "empty the Trash for good, all 9 items in it"
 has empty "Emptied from the Trash"
 has empty "holds 0B now. It was emptied, so the space is back."
 [ -z "$(ls -A "$trash/files")" ] || fail "$trash/files is not empty"
@@ -129,6 +179,10 @@ mkdir -p "$root/cwd/rel/Trash/files/victim"
 fake "$HOME/.cache/opencode/again" 4096
 (cd "$root/cwd" && XDG_DATA_HOME=rel "$bin" --yes opencode-cache >"$out/relative" 2>&1) || true
 has relative "XDG_DATA_HOME is rel, not an absolute path"
+has relative "reclaim refuses the Trash: XDG_DATA_HOME is rel"
+if grep -qF -- "--empty-trash" "$out/relative"; then
+    fail "a refused Trash suggests --empty-trash"
+fi
 [ -e "$HOME/.cache/opencode/again" ] || fail "a relative XDG_DATA_HOME still trashed"
 printf 'y\n' | XDG_DATA_HOME=/ RECLAIM_TTY=/dev/stdin "$bin" --empty-trash puppeteer >"$out/root" 2>&1 || true
 has root "the Trash /Trash is not in the home folder"

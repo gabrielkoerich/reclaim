@@ -1,12 +1,17 @@
 # The steps that ship with reclaim. Add your own, replace one by name, or list names under
-# `disable`, in ~/.config/reclaim/steps.toml.
+# `disable`, in ~/.config/reclaim/steps.toml. Two steps may share a name when one is for macOS
+# and the other for Linux, and a step of yours with that name replaces both.
 #
 # In that file, `protect = ["~/Vault"]` names folders nothing may touch, not even with --force.
 #
 # A step has one of:
 #   run        a shell command
 #   paths      globs moved to the Trash, ~ is the home folder. As in a shell, * skips a name
-#              that starts with a dot, so a hidden folder is matched only when it is named
+#              that starts with a dot, so a hidden folder is matched only when it is named.
+#              A path can start with $XDG_CACHE_HOME, $XDG_DATA_HOME, $XDG_STATE_HOME or
+#              $GRADLE_USER_HOME, which are ~/.cache, ~/.local/share, ~/.local/state and
+#              ~/.gradle when unset or not absolute, but a path under a relative $GRADLE_USER_HOME
+#              matches nothing. Use them only for a tool that follows them
 #   worktrees  folders to look for git repositories in, up to three levels down. Worktrees on
 #              a branch that is merged or squashed into the default branch go to the Trash,
 #              unless they have changes, are locked or are detached. The branch stays.
@@ -59,11 +64,13 @@ group = "caches"
 needs = "go"
 run = "go clean -cache"
 
+# The folder, not pip3 cache purge, which needs pip3 on PATH. pip in a venv or from pyenv fills
+# this cache too, uv pip has its own in the uv step
+
 [[step]]
 name = "pip"
 group = "caches"
-needs = "pip3"
-run = "pip3 cache purge"
+paths = ["~/Library/Caches/pip", "$XDG_CACHE_HOME/pip"]
 
 [[step]]
 name = "pnpm"
@@ -81,7 +88,7 @@ paths = ["~/.cache/puppeteer"]
 [[step]]
 name = "node-gyp"
 group = "caches"
-paths = ["~/Library/Caches/node-gyp", "~/.cache/node-gyp"]
+paths = ["~/Library/Caches/node-gyp", "$XDG_CACHE_HOME/node-gyp"]
 
 [[step]]
 name = "hardhat"
@@ -92,7 +99,7 @@ paths = ["~/Library/Caches/hardhat-nodejs"]
 [[step]]
 name = "opencode-cache"
 group = "caches"
-paths = ["~/.cache/opencode"]
+paths = ["$XDG_CACHE_HOME/opencode"]
 
 # ~/Library/Caches, as a list of folders known to be safe. Never a wildcard over it: Apple's own
 # caches, such as CloudKit, belong to the system.
@@ -102,7 +109,7 @@ name = "library-caches"
 os = "macos"
 group = "library"
 consent = "always-ask"
-note = "downloads of developer tools, each tool fetches them again"
+note = "downloads of developer tools, each tool fetches them again, Playwright and Cypress on playwright install or cypress install"
 paths = [
     "~/Library/Caches/colima",
     "~/Library/Caches/org.swift.swiftpm",
@@ -112,7 +119,6 @@ paths = [
     "~/Library/Caches/Cypress",
     "~/Library/Caches/electron",
     "~/Library/Caches/typescript",
-    "~/Library/Caches/JetBrains",
     "~/Library/Caches/ort.pyke.io",
 ]
 
@@ -147,6 +153,90 @@ check = "pgrep -x Telegram; [ $? -eq 1 ]"
 skipped = "Telegram is open"
 paths = ["~/Library/Caches/ru.keepcoder.Telegram"]
 note = "media Telegram downloads again when you open a chat"
+
+# ~/.cache on Linux, as a list of folders known to be safe, as library-caches. JetBrains is left
+# out: its cache folder also holds the local history of each project
+
+[[step]]
+name = "dev-caches"
+os = "linux"
+group = "caches"
+consent = "always-ask"
+note = "downloads of developer tools, each tool fetches them again, Playwright and Cypress on playwright install or cypress install"
+paths = [
+    "$XDG_CACHE_HOME/colima",
+    "$XDG_CACHE_HOME/org.swift.swiftpm",
+    "$XDG_CACHE_HOME/yarn",
+    "$XDG_CACHE_HOME/ms-playwright",
+    "$XDG_CACHE_HOME/Cypress",
+    "$XDG_CACHE_HOME/electron",
+    "$XDG_CACHE_HOME/typescript",
+    "$XDG_CACHE_HOME/ort.pyke.io",
+]
+
+# The browsers keep their profiles in ~/.config and ~/.mozilla, only the cache folders go. A
+# browser on Linux runs as chrome, chromium, brave or firefox, so these name those processes
+
+[[step]]
+name = "brave-cache"
+os = "linux"
+group = "browsers"
+consent = "always-ask"
+check = "pgrep -x brave; [ $? -eq 1 ]"
+skipped = "Brave is open"
+paths = ["$XDG_CACHE_HOME/BraveSoftware"]
+
+[[step]]
+name = "chrome-cache"
+os = "linux"
+group = "browsers"
+consent = "always-ask"
+check = "pgrep -x chrome; [ $? -eq 1 ]"
+skipped = "Chrome is open"
+paths = [
+    "$XDG_CACHE_HOME/google-chrome",
+    "$XDG_CACHE_HOME/google-chrome-beta",
+    "$XDG_CACHE_HOME/google-chrome-unstable",
+]
+
+# The snap of Chromium runs as chrome, and older Ubuntu packages as chromium-browse
+
+[[step]]
+name = "chromium-cache"
+os = "linux"
+group = "browsers"
+consent = "always-ask"
+check = "pgrep -x 'chromium|chromium-browse|chrome'; [ $? -eq 1 ]"
+skipped = "Chromium is open"
+paths = ["$XDG_CACHE_HOME/chromium"]
+
+# Debian runs firefox-esr, and some builds name the main process GeckoMain
+
+[[step]]
+name = "firefox-cache"
+os = "linux"
+group = "browsers"
+consent = "always-ask"
+check = "pgrep -x 'firefox|firefox-bin|firefox-esr|GeckoMain'; [ $? -eq 1 ]"
+skipped = "Firefox is open"
+paths = ["$XDG_CACHE_HOME/mozilla/firefox"]
+
+[[step]]
+name = "thumbnails"
+os = "linux"
+group = "caches"
+paths = ["$XDG_CACHE_HOME/thumbnails"]
+note = "previews of pictures and videos, the file manager makes them again"
+
+# Nothing here needs root, as reclaim refuses to run as root. apt, dnf, snap and the journal are
+# left to their own tools
+
+[[step]]
+name = "flatpak"
+os = "linux"
+needs = "flatpak"
+run = "flatpak uninstall --unused -y --user"
+note = "runtimes and extensions no app of your own installation uses"
 
 # Xcode
 
@@ -200,6 +290,27 @@ check = "docker info"
 run = "docker builder prune -f && docker image prune -f"
 note = "the build cache and dangling images, containers and volumes stay"
 
+# Not podman system prune, which also takes stopped containers
+
+[[step]]
+name = "podman"
+group = "containers"
+needs = "podman"
+check = "podman info"
+run = "podman image prune -f"
+note = "dangling images, containers and volumes stay"
+
+# Gradle prunes what it has not used in a month itself, so this takes all of it and only when named.
+# A daemon holds the caches open, the [o] keeps pgrep from matching its own shell
+
+[[step]]
+name = "gradle"
+consent = "opt-in"
+check = "pgrep -f '[o]rg.gradle.launcher.daemon'; [ $? -eq 1 ]"
+skipped = "a Gradle daemon runs, gradle --stop ends it"
+paths = ["$GRADLE_USER_HOME/caches"]
+note = "every download and build cache of Gradle, the next build fetches them again, but not an artifact whose repository is gone"
+
 # Build output of cargo, in every target folder up to six levels under a code folder. A unit is one
 # crate compiled with one set of features and flags, and cargo keeps every one it ever built. What
 # no build of the last two weeks compiled or depends on goes, and so does the incremental cache of a
@@ -239,7 +350,10 @@ rust_toolchains = [
 name = "hf-cache"
 group = "models"
 consent = "forced"
-paths = ["~/.cache/huggingface/hub/models--*", "~/.cache/huggingface/hub/datasets--*"]
+paths = [
+    "$XDG_CACHE_HOME/huggingface/hub/models--*",
+    "$XDG_CACHE_HOME/huggingface/hub/datasets--*",
+]
 older_than_days = 30
 note = "models and datasets downloaded over a month ago, each downloads again when loaded"
 
@@ -293,9 +407,9 @@ name = "opencode-sessions"
 group = "agents"
 consent = "always-ask"
 paths = [
-    "~/.local/share/opencode/storage",
-    "~/.local/share/opencode/tool-output",
-    "~/.local/share/opencode/log",
+    "$XDG_DATA_HOME/opencode/storage",
+    "$XDG_DATA_HOME/opencode/tool-output",
+    "$XDG_DATA_HOME/opencode/log",
 ]
 older_than_days = 30
 each = "file"
@@ -304,7 +418,7 @@ each = "file"
 name = "opencode-snapshots"
 group = "agents"
 consent = "always-ask"
-paths = ["~/.local/share/opencode/snapshot/*"]
+paths = ["$XDG_DATA_HOME/opencode/snapshot/*"]
 older_than_days = 30
 note = "the undo history of projects opencode has not touched lately"
 
