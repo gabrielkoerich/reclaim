@@ -315,11 +315,8 @@ fn newest_file(folder: &Path) -> Option<SystemTime> {
             let Ok(metadata) = entry.metadata() else {
                 continue;
             };
-            // Listing an evicted iCloud folder downloads it
-            if size::is_dataless(&metadata) {
-                continue;
-            }
-            if metadata.is_dir() {
+            // Listing an evicted iCloud folder downloads it, its own date still counts
+            if metadata.is_dir() && !size::is_dataless(&metadata) {
                 pending.push(entry.path());
             } else {
                 newest = newest.max(metadata.modified().ok());
