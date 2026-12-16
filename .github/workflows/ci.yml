@@ -88,6 +88,7 @@ jobs:
         id: version
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # Nothing is tagged without the token, a tag with no crate behind it stalls the next release
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
@@ -108,12 +109,13 @@ jobs:
             elif echo "$SUBJECTS" | grep -qE '^feat(\(.*\))?:'; then V="$MA.$((MI + 1)).0"
             else V="$MA.$MI.$((PA + 1))"; fi
           fi
+          sh .github/scripts/release-tag.sh "v$V"
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "releasing v$V"
 
 
   # Publish first: a tag without a crate is worse than a crate without a tag. The release starts
-  # with no assets, so crates.io never waits for a macOS runner, and the binary jobs fill it in
+  # as a draft with no assets, so crates.io and the tag never wait for a macOS runner
   publish:
     needs: version
     if: needs.version.outputs.version
@@ -126,6 +128,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+
+      # A push that computed the same version while this one waited stops here
+      - name: Check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: sh .github/scripts/release-tag.sh "v$VERSION"
 
       # A re-run after a failed tag finds the crate already there and goes on to tag it
       - name: Publish to crates.io
@@ -142,22 +151,28 @@ jobs:
           sed -i "0,/^version = .*/s//version = \"$VERSION\"/" Cargo.toml
           cargo publish --allow-dirty
 
-      - name: Tag and release
+      # A draft creates no tag of its own, so the tag is made first
+      - name: Tag and draft the release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
+          state=$(sh .github/scripts/release-tag.sh "v$VERSION")
+          if [ "$state" = absent ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA" >/dev/null
+          fi
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             echo "release v$VERSION already exists"
             exit 0
           fi
-          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes
+          gh release create "v$VERSION" --draft --verify-tag --title "v$VERSION" --generate-notes
 
   # Static musl binaries for Linux. Plain cargo links them with rust-lld, as no dependency builds C
   # code, so no zig or cross is needed and both targets build on one x86_64 runner
   linux-binaries:
     needs: [version, publish]
-    runs-on: ubuntu-latest
+    # Pinned to an image, as apt packages come and go between them: 26.04 has no qemu-user-static
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
@@ -178,13 +193,13 @@ jobs:
           perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml
           grep -m1 '^version' Cargo.toml
 
-      - run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user
 
       - name: Build
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          for pair in "x86_64-unknown-linux-musl:x86-64:" "aarch64-unknown-linux-musl:ARM aarch64:qemu-aarch64-static"; do
+          for pair in "x86_64-unknown-linux-musl:x86-64:" "aarch64-unknown-linux-musl:ARM aarch64:qemu-aarch64"; do
             target="${pair%%:*}"
             rest="${pair#*:}"
             arch="${rest%%:*}"
@@ -209,7 +224,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
-        run: gh release upload "v$VERSION" reclaim-*-linux-musl.tar.gz --clobber
+        run: |
+          sh .github/scripts/release-tag.sh "v$VERSION" required
+          gh release upload "v$VERSION" reclaim-*-linux-musl.tar.gz --clobber
 
   # Both targets on one Intel runner, as GitHub's arm64 runners dropped three releases for lack of capacity.
   # With no runner, crates.io and Linux still ship, and re-running the failed jobs adds these and the formula
@@ -249,18 +266,46 @@ jobs:
             tar -czf "reclaim-$target.tar.gz" -C "target/$target/release" reclaim
           done
           # The runner is Intel, so only that binary can be run here
-          target/x86_64-apple-darwin/release/reclaim --version | grep -qx "reclaim $VERSION"
+          [ "$(target/x86_64-apple-darwin/release/reclaim --version)" = "reclaim $VERSION" ]
 
       - name: Upload to the release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
-        run: gh release upload "v$VERSION" reclaim-*-apple-darwin.tar.gz --clobber
+        run: |
+          sh .github/scripts/release-tag.sh "v$VERSION" required
+          gh release upload "v$VERSION" reclaim-*-apple-darwin.tar.gz --clobber
+
+  # Published once all four binaries are on it. Without a macOS runner it stays a draft, with the crate
+  # and the tag already out, until a re-run of the failed jobs gets here
+  release:
+    needs: [version, linux-binaries, macos-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # A late re-run of an older release must not take "latest" from a newer one
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sh .github/scripts/release-tag.sh "v$VERSION" required
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+          latest="${latest#v}"
+          make_latest=true
+          if [ -n "$latest" ] && [ "$latest" != "$VERSION" ] &&
+            [ "$(printf '%s\n%s\n' "$latest" "$VERSION" | sort -V | tail -n1)" = "$latest" ]; then
+            make_latest=false
+          fi
+          gh release edit "v$VERSION" --draft=false --latest="$make_latest"
 
   # Homebrew downloads without the quarantine attribute, so the macOS binaries run with the
   # ad-hoc signature the linker gives them. A download in a browser would need notarization
   homebrew:
-    needs: [version, linux-binaries, macos-binaries]
+    needs: [version, release]
     runs-on: ubuntu-latest
     # Its own group, so a formula waiting on a re-run never holds up the next publish
     concurrency:
