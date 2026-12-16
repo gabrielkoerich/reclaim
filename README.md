@@ -22,6 +22,8 @@ cargo install reclaim-cli --locked
 
 Or download an archive from the [releases page](https://github.com/gabrielkoerich/reclaim/releases/latest): `reclaim-<target>.tar.gz` for Apple silicon and Intel Macs, and static musl builds for x86_64 and aarch64 Linux.
 
+The Mac binaries are ad-hoc signed, so a Mac archive downloaded in a browser needs `xattr -d com.apple.quarantine reclaim` before the first run.
+
 ## Clean
 
 ```sh
